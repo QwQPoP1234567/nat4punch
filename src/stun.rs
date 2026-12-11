@@ -15,16 +15,20 @@ const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 
 /// Public RFC 5389 STUN servers (diverse CN + Global providers/IPs to accurately detect Symmetric NAT & PBA blocks).
 pub const DEFAULT_STUN_SERVERS: &[&str] = &[
-    "stun.cloudflare.com:3478",
     "stun.miwifi.com:3478",
     "stun.qq.com:3478",
     "stun.chat.bilibili.com:3478",
     "stun.hitv.com:3478",
+    "stun.cloudflare.com:3478",
+    "stun.syncthing.net:3478",
+    "stun.nextcloud.com:443",
     "stun.l.google.com:19302",
     "stun1.l.google.com:19302",
     "stun2.l.google.com:19302",
-    "stun.syncthing.net:3478",
-    "stun.nextcloud.com:443",
+    "stun3.l.google.com:19302",
+    "stun4.l.google.com:19302",
+    "stun.sipgate.net:3478",
+    "stun.voip.blackberry.com:3478",
 ];
 
 /// Build a 20-byte RFC 5389 STUN Binding Request and return (packet, tx_id).
@@ -288,7 +292,7 @@ pub async fn probe_ipv4_nat(
                 continue;
             }
             used_targets.push(addr);
-            match stun_query(socket, addr, Duration::from_millis(1200)).await {
+            match stun_query(socket, addr, Duration::from_millis(800)).await {
                 Ok(mapped) => {
                     debug!("STUN {} -> {}", addr, mapped);
                     samples.push(mapped);
@@ -341,7 +345,7 @@ pub async fn build_nat_profile(
     stun_servers: &[String],
     enable_upnp: bool,
 ) -> NatProfile {
-    let (nat_type, samples) = probe_ipv4_nat(socket_v4, stun_servers, 8).await;
+    let (nat_type, samples) = probe_ipv4_nat(socket_v4, stun_servers, 12).await;
     let public_ipv4 = samples.last().map(|s| s.ip().to_string());
     let last_public_port = samples.last().map(|s| s.port());
 
@@ -379,5 +383,73 @@ pub async fn build_nat_profile(
         public_ipv6,
         upnp_addr,
         local_addrs,
+    }
+}
+
+/// Merge newly probed STUN IPv4 samples into a cross-retry history (up to `max_history` samples
+/// sharing the current public IPv4) to refine CGNAT PBA bounds and enrich priority target ports.
+pub fn merge_nat_samples(
+    profile: &mut NatProfile,
+    history: &mut Vec<SocketAddr>,
+    max_history: usize,
+) {
+    let Some(cur_ip) = profile
+        .public_ipv4
+        .as_deref()
+        .and_then(|s| s.parse::<Ipv4Addr>().ok())
+    else {
+        return;
+    };
+
+    // Drop samples from a different external IPv4 (e.g. carrier IP rotation / multi-WAN switch)
+    history.retain(|a| match a.ip() {
+        IpAddr::V4(ip) => ip == cur_ip,
+        _ => false,
+    });
+
+    for &s in &profile.samples {
+        if let IpAddr::V4(ip) = s.ip() {
+            if ip == cur_ip {
+                history.push(s);
+            }
+        }
+    }
+    if history.len() > max_history {
+        let excess = history.len() - max_history;
+        history.drain(0..excess);
+    }
+
+    // Refine PBA min/max range with accumulated observations when NAT is non-Cone & non-Sequential
+    if history.len() >= 3
+        && matches!(
+            profile.nat_type,
+            NatType::SymmetricPortBlock { .. } | NatType::SymmetricRandom
+        )
+    {
+        let min_p = history.iter().map(|s| s.port()).min().unwrap();
+        let max_p = history.iter().map(|s| s.port()).max().unwrap();
+        if max_p.saturating_sub(min_p) <= 8192 {
+            profile.nat_type = NatType::SymmetricPortBlock {
+                min_port: min_p,
+                max_port: max_p,
+            };
+        } else {
+            profile.nat_type = NatType::SymmetricRandom;
+        }
+    }
+
+    // Populate up to 20 most-recent unique samples so peer sweeps prioritize active observed ports
+    let mut unique_recent: Vec<SocketAddr> = Vec::with_capacity(20);
+    for &s in history.iter().rev() {
+        if !unique_recent.contains(&s) {
+            unique_recent.push(s);
+            if unique_recent.len() >= 20 {
+                break;
+            }
+        }
+    }
+    unique_recent.reverse();
+    if !unique_recent.is_empty() {
+        profile.samples = unique_recent;
     }
 }

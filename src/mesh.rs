@@ -10,7 +10,7 @@ use crate::protocol::{
 };
 use crate::punch::{bind_reusable_udp, punch_hole, PunchConfig};
 use crate::state::{AppState, PeerSnapshot};
-use crate::stun::{build_nat_profile, stun_query};
+use crate::stun::{build_nat_profile, merge_nat_samples, stun_query};
 use crate::tun_dev::open_tun_device;
 use crate::tunnel::connect_signal_ws;
 use anyhow::{anyhow, Result};
@@ -626,6 +626,7 @@ async fn register_and_punch_peer(
     let task_handle = tokio::spawn(async move {
         let is_initiator = my_peer_id < remote_peer_id;
         let mut attempt = 0u32;
+        let mut history_samples: Vec<SocketAddr> = Vec::new();
 
         loop {
             attempt += 1;
@@ -672,10 +673,12 @@ async fn register_and_punch_peer(
                 !punch_cfg.disable_upnp,
             )
             .await;
+            merge_nat_samples(&mut local_profile, &mut history_samples, 32);
             info!(
-                "[Mesh {}] 本机 NAT 探测完成 (第{}轮): type={:?}, ipv4={:?}:{:?}, ipv6={:?}",
+                "[Mesh {}] 本机 NAT 探测完成 (第{}轮, 累积样本={}): type={:?}, ipv4={:?}:{:?}, ipv6={:?}",
                 remote_vip,
                 attempt,
+                history_samples.len(),
                 local_profile.nat_type,
                 local_profile.public_ipv4,
                 local_profile.last_public_port,
@@ -731,7 +734,14 @@ async fn register_and_punch_peer(
             );
 
             let fresh_port = if local_profile.nat_type.is_symmetric() {
-                refresh_base_port(&sock_v4, &stun_servers).await
+                let extra = refresh_recent_ports(&sock_v4, &stun_servers, 3).await;
+                if !extra.is_empty() {
+                    local_profile.samples.extend_from_slice(&extra);
+                    merge_nat_samples(&mut local_profile, &mut history_samples, 32);
+                    extra.last().map(|s| s.port())
+                } else {
+                    local_profile.last_public_port
+                }
             } else {
                 local_profile.last_public_port
             };
@@ -951,15 +961,23 @@ async fn register_and_punch_peer(
     peer_tasks.lock().await.push(task_handle);
 }
 
-async fn refresh_base_port(sock: &UdpSocket, stun_servers: &[String]) -> Option<u16> {
+async fn refresh_recent_ports(
+    sock: &UdpSocket,
+    stun_servers: &[String],
+    count: usize,
+) -> Vec<SocketAddr> {
+    let mut results = Vec::with_capacity(count);
     for server in stun_servers {
+        if results.len() >= count {
+            break;
+        }
         if let Ok(Ok(mut addrs)) = timeout(Duration::from_secs(1), lookup_host(server)).await {
             if let Some(addr) = addrs.find(|a| a.is_ipv4()) {
-                if let Ok(mapped) = stun_query(sock, addr, Duration::from_millis(800)).await {
-                    return Some(mapped.port());
+                if let Ok(mapped) = stun_query(sock, addr, Duration::from_millis(650)).await {
+                    results.push(mapped);
                 }
             }
         }
     }
-    None
+    results
 }
