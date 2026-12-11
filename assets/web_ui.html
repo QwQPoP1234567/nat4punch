@@ -700,10 +700,13 @@
       if (!s) return '-';
       const map = {
         'LAN-Direct': '同局域网直连',
+        'LAN/UPnP-Direct': '同局域网 / UPnP / PCP 并行直连',
         'IPv6-Direct': 'IPv6 直连',
         'UPnP-Direct': 'UPnP/NAT-PMP 映射直连',
+        'UPnP/PCP-Direct': 'UPnP / PCP (RFC 6887) 映射直连',
         'UPnP/NAT-PMP': 'UPnP/NAT-PMP 映射直连',
-        'PortPreservation-Strike': '源端口保持确定性直连',
+        'PortPreservation-Strike': '源端口保持 / 知名端口直连',
+        'TCP-Assisted-UDP-Direct': 'TCP 同时打开辅助直连',
         'Cone/Predict-Direct': '锥形/端口预测直连',
         'Dual-NAT4-PortPrediction-Matrix': '双 NAT4 端口预测矩阵',
         'Cone-vs-NAT4-PBA-ExpandingSweep': '锥形对 NAT4 端口块渐进扩扫',

@@ -749,9 +749,11 @@ async fn register_and_punch_peer(
                 local_profile.last_public_port = Some(p);
             }
 
+            let ready_sent_at = Instant::now();
             let ready_msg = SignalMsg::PunchReady {
                 session_id,
                 fresh_port,
+                rtt_ms: None,
                 to: Some(remote_peer_id.clone()),
                 from: Some(my_peer_id.clone()),
             };
@@ -759,12 +761,41 @@ async fn register_and_punch_peer(
                 let _ = ws_tx.send(Message::Text(json));
             }
 
+            let mut peer_rtt_ms: Option<u32> = None;
+            let mut local_sync_rtt_ms: u32 = 0;
             if let Ok(Some(SignalMsg::PunchReady {
-                fresh_port: Some(rp),
+                fresh_port: rp_opt,
+                rtt_ms: prtt,
                 ..
             })) = timeout(Duration::from_secs(12), sig_rx.recv()).await
             {
-                remote_profile.last_public_port = Some(rp);
+                local_sync_rtt_ms = ready_sent_at.elapsed().as_millis().min(2000) as u32;
+                if let Some(rp) = rp_opt {
+                    remote_profile.last_public_port = Some(rp);
+                }
+                peer_rtt_ms = prtt;
+            }
+
+            // DCUtR RTT-compensated synchronized start:
+            // If initiator observed a clean signaling round-trip, delay slightly (~RTT/2) on the
+            // faster side so both peers' first probe waves reach each other's NAT simultaneously!
+            let sync_delay_ms = if let Some(prtt) = peer_rtt_ms {
+                if prtt > local_sync_rtt_ms + 10 {
+                    ((prtt - local_sync_rtt_ms) / 2).min(350)
+                } else {
+                    0
+                }
+            } else if is_initiator && local_sync_rtt_ms > 20 && local_sync_rtt_ms < 800 {
+                (local_sync_rtt_ms / 2).min(250)
+            } else {
+                0
+            };
+            if sync_delay_ms > 0 {
+                info!(
+                    "[Mesh {}] DCUtR RTT 同步起跑补偿: 延迟 {}ms 对齐双端首波探测包",
+                    remote_vip, sync_delay_ms
+                );
+                tokio::time::sleep(Duration::from_millis(sync_delay_ms as u64)).await;
             }
 
             match punch_hole(

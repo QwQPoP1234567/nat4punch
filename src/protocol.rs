@@ -115,10 +115,12 @@ pub enum SignalMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
-    /// Synchronize punch start (carrying a fresh base port right before punching).
+    /// Synchronize punch start (carrying a fresh base port & measured signaling RTT for DCUtR sync).
     PunchReady {
         session_id: u64,
         fresh_port: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rtt_ms: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

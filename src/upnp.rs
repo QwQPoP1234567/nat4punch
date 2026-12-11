@@ -12,20 +12,87 @@ use tracing::debug;
 
 const SSDP_ADDR: &str = "239.255.255.250:1900";
 
-/// Discover local gateway via UPnP IGD and NAT-PMP (RFC 6886) in parallel,
+/// Discover local gateway via UPnP IGD, NAT-PMP (RFC 6886), and PCP (RFC 6887) in parallel,
 /// request a UDP port mapping, and return external SocketAddr if WAN IP is public.
 pub async fn try_map_udp_port(local_ip: Ipv4Addr, local_port: u16) -> Result<SocketAddr> {
     let upnp_fut = try_upnp_igd(local_ip, local_port);
     let pmp_fut = try_nat_pmp(local_ip, local_port);
-    let (upnp_res, pmp_res) = tokio::join!(upnp_fut, pmp_fut);
+    let pcp_fut = try_pcp_map(local_ip, local_port);
+    let (upnp_res, pmp_res, pcp_res) = tokio::join!(upnp_fut, pmp_fut, pcp_fut);
 
     if let Ok(addr) = upnp_res {
+        return Ok(addr);
+    }
+    if let Ok(addr) = pcp_res {
         return Ok(addr);
     }
     if let Ok(addr) = pmp_res {
         return Ok(addr);
     }
-    Err(anyhow!("Neither UPnP IGD nor NAT-PMP succeeded"))
+    Err(anyhow!("Neither UPnP IGD, PCP (RFC 6887), nor NAT-PMP succeeded"))
+}
+
+/// RFC 6887 PCP (Port Control Protocol) MAP request on UDP port 5351 against likely gateways (.1/.254).
+/// Many modern routers and ISP CPE gateways disable UPnP but support PCP v2.
+async fn try_pcp_map(local_ip: Ipv4Addr, local_port: u16) -> Result<SocketAddr> {
+    use rand::RngCore;
+    let oct = local_ip.octets();
+    let gateways = [
+        Ipv4Addr::new(oct[0], oct[1], oct[2], 1),
+        Ipv4Addr::new(oct[0], oct[1], oct[2], 254),
+    ];
+
+    let sock = UdpSocket::bind("0.0.0.0:0").await?;
+    let mut nonce = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce);
+
+    // 60-byte RFC 6887 PCP MAP Request
+    let mut req = [0u8; 60];
+    req[0] = 2; // Version = 2 (PCP)
+    req[1] = 1; // R=0 (Request), Opcode=1 (MAP)
+    req[4..8].copy_from_slice(&1800u32.to_be_bytes()); // Requested Lifetime = 1800s
+    // Client IP as IPv4-mapped IPv6 (::ffff:a.b.c.d) at bytes 8..24
+    req[18] = 0xff;
+    req[19] = 0xff;
+    req[20..24].copy_from_slice(&oct);
+    // MAP Opcode payload (bytes 24..60):
+    req[24..36].copy_from_slice(&nonce); // 96-bit Mapping Nonce
+    req[36] = 17; // Protocol = UDP (17)
+    req[40..42].copy_from_slice(&local_port.to_be_bytes()); // Internal Port
+    req[42..44].copy_from_slice(&local_port.to_be_bytes()); // Suggested External Port
+    // Suggested External IP = ::ffff:0.0.0.0 (let gateway choose public WAN IP)
+    req[54] = 0xff;
+    req[55] = 0xff;
+
+    let mut buf = [0u8; 128];
+    for gw in gateways {
+        let gw_addr = SocketAddr::new(IpAddr::V4(gw), 5351);
+        let _ = sock.send_to(&req, gw_addr).await;
+        if let Ok(Ok((n, _))) = timeout(Duration::from_millis(500), sock.recv_from(&mut buf)).await {
+            // Valid PCP MAP response: >= 60 bytes, version=2, opcode=0x81 (R=1|MAP), result_code=0
+            if n >= 60 && buf[0] == 2 && buf[1] == 0x81 && buf[3] == 0 && buf[24..36] == nonce {
+                let assigned_port = u16::from_be_bytes([buf[42], buf[43]]);
+                let is_v4_mapped = buf[44..54].iter().all(|&b| b == 0)
+                    && buf[54] == 0xff
+                    && buf[55] == 0xff;
+                if assigned_port > 0 && is_v4_mapped {
+                    let ext_ip = Ipv4Addr::new(buf[56], buf[57], buf[58], buf[59]);
+                    if !ext_ip.is_private()
+                        && !ext_ip.is_loopback()
+                        && !(ext_ip.octets()[0] == 100 && (ext_ip.octets()[1] & 0xC0) == 64)
+                    {
+                        debug!(
+                            "PCP (RFC 6887) mapped {}:{} via gateway {}",
+                            ext_ip, assigned_port, gw
+                        );
+                        return Ok(SocketAddr::new(IpAddr::V4(ext_ip), assigned_port));
+                    }
+                }
+            }
+        }
+    }
+
+    Err(anyhow!("PCP unavailable"))
 }
 
 /// RFC 6886 NAT-PMP UDP port mapping against likely gateway (.1 / .254) on UDP port 5351.

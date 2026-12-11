@@ -915,6 +915,7 @@ async fn run_peer(opts: PeerOptions) -> Result<()> {
     let ready_msg = SignalMsg::PunchReady {
         session_id,
         fresh_port,
+        rtt_ms: None,
         to: None,
         from: None,
     };

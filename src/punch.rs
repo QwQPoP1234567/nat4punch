@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep, timeout, Instant};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 /// Aggressive configuration knobs for the NAT4 hole-punching engine.
 #[derive(Debug, Clone)]
@@ -94,111 +94,142 @@ pub async fn punch_hole(
         cfg.predict_window
     );
 
-    // Stage 1: Same-LAN direct shortcut (fast, 400ms)
-    if !remote_profile.local_addrs.is_empty()
-        && local_profile.public_ipv4 == remote_profile.public_ipv4
-    {
-        debug!(
-            "Stage 1: Trying LAN direct addresses {:?}",
-            remote_profile.local_addrs
-        );
-        if let Ok(res) = single_socket_punch(
-            session_id,
-            is_initiator,
-            local_v4.clone(),
-            &remote_profile.local_addrs,
-            0,
-            Duration::from_millis(400),
-            "LAN-Direct",
-        )
-        .await
-        {
-            return Ok(res);
-        }
-    }
-
-    // Stage 2: IPv6 direct punch (only if BOTH peers actually have public IPv6!)
-    if !cfg.disable_ipv6 && local_profile.public_ipv6.is_some() {
-        if let (Some(sock_v6), Some(remote_v6)) = (&local_v6, remote_profile.public_ipv6) {
-            info!("Stage 2: Trying IPv6 direct punch -> {}", remote_v6);
-            if let Ok(res) = single_socket_punch(
-                session_id,
-                is_initiator,
-                sock_v6.clone(),
-                &[remote_v6],
-                0,
-                Duration::from_millis(1800),
-                "IPv6-Direct",
-            )
-            .await
-            {
-                return Ok(res);
-            }
-        }
-    }
-
-    // Stage 3: UPnP mapped address (downgrades NAT4 to NAT1 on at least one side)
-    if !cfg.disable_upnp {
-        if let Some(upnp_target) = remote_profile.upnp_addr {
-            info!("Stage 3: Trying UPnP direct punch -> {}", upnp_target);
-            if let Ok(res) = single_socket_punch(
-                session_id,
-                is_initiator,
-                local_v4.clone(),
-                &[upnp_target],
-                0,
-                Duration::from_millis(1800),
-                "UPnP-Direct",
-            )
-            .await
-            {
-                return Ok(res);
-            }
-        }
-    }
-
-    let remote_ip: Ipv4Addr = remote_profile
-        .public_ipv4
-        .as_deref()
-        .ok_or_else(|| anyhow!("Remote peer has no public IPv4"))?
-        .parse()?;
-
     // Default low-TTL pre-punch (TTL=4) opens local NAT/CGNAT mapping without reaching remote
     // firewall/IDS before peer sends back (Yuan Wei et al. / NATBLASTER literature technique).
     let pre_punch_ttl = if cfg.low_ttl > 0 { cfg.low_ttl } else { 4 };
 
-    // Stage 3.5: RFC 4787 Port Preservation Strike (when either side is Symmetric NAT)
-    // Scale shared port count with preset (mild=32, aggressive=48, extreme=96).
-    if local_profile.nat_type.is_symmetric() || remote_profile.nat_type.is_symmetric() {
-        let pp_ports = if cfg.birthday_sockets >= 1024 {
-            96
-        } else if cfg.birthday_sockets <= 256 {
-            32
-        } else {
-            48
-        };
-        let pp_timeout = if cfg.birthday_sockets >= 1024 {
-            Duration::from_millis(2400)
-        } else {
-            Duration::from_millis(1800)
-        };
-        info!(
-            "Stage 3.5 (PortPreservation-Strike): binding {} deterministic shared source ports -> {}",
-            pp_ports, remote_ip
-        );
-        if let Ok(ok) = port_preservation_strike(
-            session_id,
-            is_initiator,
-            remote_ip,
-            pp_ports,
-            pre_punch_ttl,
-            pp_timeout,
-        )
-        .await
+    let remote_ip_opt: Option<Ipv4Addr> = remote_profile
+        .public_ipv4
+        .as_deref()
+        .and_then(|s| s.parse().ok());
+
+    // Stage 1-3.5 Parallel Fast-Path Race (saves 4-6s vs serial probing!):
+    // Simultaneously race: (A) LAN + UPnP/NAT-PMP/PCP on local_v4, (B) IPv6 direct on sock_v6,
+    // and (C) RFC 4787 Port Preservation + Well-Known Service Ports (443/53/123/500/3478/4500).
+    {
+        let (race_tx, mut race_rx) = mpsc::channel::<PunchSuccess>(4);
+        let mut race_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+        // Track A: LAN direct + UPnP/NAT-PMP/PCP direct on local_v4 (combined to avoid recv contention)
+        let mut fast_v4_targets: Vec<SocketAddr> = Vec::new();
+        if !remote_profile.local_addrs.is_empty()
+            && local_profile.public_ipv4 == remote_profile.public_ipv4
         {
-            return Ok(ok);
+            fast_v4_targets.extend(remote_profile.local_addrs.iter().copied());
+        }
+        if !cfg.disable_upnp {
+            if let Some(upnp_target) = remote_profile.upnp_addr {
+                if !fast_v4_targets.contains(&upnp_target) {
+                    fast_v4_targets.push(upnp_target);
+                }
+            }
+        }
+        if !fast_v4_targets.is_empty() {
+            let strategy = if remote_profile.upnp_addr.is_some()
+                && local_profile.public_ipv4 != remote_profile.public_ipv4
+            {
+                "UPnP/PCP-Direct"
+            } else {
+                "LAN/UPnP-Direct"
+            };
+            info!(
+                "FastRace Track A ({}): racing {:?} on local_v4",
+                strategy, fast_v4_targets
+            );
+            let tx = race_tx.clone();
+            let sock = local_v4.clone();
+            race_handles.push(tokio::spawn(async move {
+                if let Ok(ok) = single_socket_punch(
+                    session_id,
+                    is_initiator,
+                    sock,
+                    &fast_v4_targets,
+                    0,
+                    Duration::from_millis(1800),
+                    strategy,
+                )
+                .await
+                {
+                    let _ = tx.send(ok).await;
+                }
+            }));
+        }
+
+        // Track B: IPv6 direct punch on independent sock_v6
+        if !cfg.disable_ipv6 && local_profile.public_ipv6.is_some() {
+            if let (Some(sock_v6), Some(remote_v6)) = (&local_v6, remote_profile.public_ipv6) {
+                info!("FastRace Track B (IPv6-Direct): racing -> {}", remote_v6);
+                let tx = race_tx.clone();
+                let s6 = sock_v6.clone();
+                race_handles.push(tokio::spawn(async move {
+                    if let Ok(ok) = single_socket_punch(
+                        session_id,
+                        is_initiator,
+                        s6,
+                        &[remote_v6],
+                        0,
+                        Duration::from_millis(1800),
+                        "IPv6-Direct",
+                    )
+                    .await
+                    {
+                        let _ = tx.send(ok).await;
+                    }
+                }));
+            }
+        }
+
+        // Track C: RFC 4787 Port Preservation + Well-Known Service Ports (443/53/123/500/3478/4500)
+        if let Some(rip) = remote_ip_opt {
+            if local_profile.nat_type.is_symmetric() || remote_profile.nat_type.is_symmetric() {
+                let pp_ports = if cfg.birthday_sockets >= 1024 {
+                    96
+                } else if cfg.birthday_sockets <= 256 {
+                    32
+                } else {
+                    48
+                };
+                let pp_timeout = if cfg.birthday_sockets >= 1024 {
+                    Duration::from_millis(2400)
+                } else {
+                    Duration::from_millis(1800)
+                };
+                info!(
+                    "FastRace Track C (PortPreservation-Strike): racing {} shared + well-known ports -> {}",
+                    pp_ports, rip
+                );
+                let tx = race_tx.clone();
+                race_handles.push(tokio::spawn(async move {
+                    if let Ok(ok) = port_preservation_strike(
+                        session_id,
+                        is_initiator,
+                        rip,
+                        pp_ports,
+                        pre_punch_ttl,
+                        pp_timeout,
+                    )
+                    .await
+                    {
+                        let _ = tx.send(ok).await;
+                    }
+                }));
+            }
+        }
+
+        drop(race_tx);
+        if !race_handles.is_empty() {
+            let winner = race_rx.recv().await;
+            for h in race_handles {
+                h.abort();
+            }
+            if let Some(ok) = winner {
+                return Ok(ok);
+            }
         }
     }
+
+    let remote_ip: Ipv4Addr =
+        remote_ip_opt.ok_or_else(|| anyhow!("Remote peer has no public IPv4"))?;
 
     // Stage 4: Cone or Sequential Symmetric NAT (Multi-Socket Prediction Matrix)
     if remote_profile.nat_type.is_predictable() && local_profile.nat_type.is_predictable() {
@@ -354,7 +385,9 @@ pub async fn punch_hole(
 
     if local_is_unpredictable && !remote_is_unpredictable {
         // Local is PBA or Random NAT4, Remote is Cone or Sequential NAT4:
-        // Honor full preset socket count (mild=256, aggressive=512, extreme=1024)!
+        // Anti-LRU-eviction staged ramp-up: when extreme mode requests >512 sockets (e.g. 1024),
+        // run Phase 1 with 384 steady sockets for 10s first so CGNAT gateways with a 512 per-user
+        // mapping cap don't LRU-evict our own early holes; if not hit, ramp up to full 1024!
         let targets = build_predicted_targets(remote_ip, remote_profile, cfg.predict_window.min(8));
         let is_local_pba = matches!(local_profile.nat_type, NatType::SymmetricPortBlock { .. });
         let sock_count = if is_local_pba {
@@ -374,28 +407,77 @@ pub async fn punch_hole(
         } else {
             Duration::from_secs(24)
         };
-        info!(
-            "Stage 6A ({}): holding {} steady sockets for {}s (low-TTL={} pre-punch) -> {} remote predicted targets",
-            strategy,
-            sock_count,
-            total_window.as_secs(),
-            pre_punch_ttl,
-            targets.len()
-        );
-        if let Ok(ok) = multi_socket_matrix_punch(
-            session_id,
-            is_initiator,
-            Some(local_v4.clone()),
-            &targets,
-            sock_count,
-            targets.len(),
-            pre_punch_ttl,
-            total_window,
-            strategy,
-        )
-        .await
-        {
-            return Ok(ok);
+        if sock_count > 512 {
+            let phase1_window = Duration::from_secs(10);
+            let phase2_window = total_window.saturating_sub(phase1_window);
+            info!(
+                "Stage 6A Phase 1/2 ({}, anti-LRU): holding 384 steady sockets for {}s (low-TTL={}) -> {} targets",
+                strategy,
+                phase1_window.as_secs(),
+                pre_punch_ttl,
+                targets.len()
+            );
+            if let Ok(ok) = multi_socket_matrix_punch(
+                session_id,
+                is_initiator,
+                Some(local_v4.clone()),
+                &targets,
+                384,
+                targets.len(),
+                pre_punch_ttl,
+                phase1_window,
+                strategy,
+            )
+            .await
+            {
+                return Ok(ok);
+            }
+            info!(
+                "Stage 6A Phase 2/2 ({}, full extreme): ramping up to {} steady sockets for {}s -> {} targets",
+                strategy,
+                sock_count,
+                phase2_window.as_secs(),
+                targets.len()
+            );
+            if let Ok(ok) = multi_socket_matrix_punch(
+                session_id,
+                is_initiator,
+                Some(local_v4.clone()),
+                &targets,
+                sock_count,
+                targets.len(),
+                pre_punch_ttl,
+                phase2_window,
+                strategy,
+            )
+            .await
+            {
+                return Ok(ok);
+            }
+        } else {
+            info!(
+                "Stage 6A ({}): holding {} steady sockets for {}s (low-TTL={} pre-punch) -> {} remote predicted targets",
+                strategy,
+                sock_count,
+                total_window.as_secs(),
+                pre_punch_ttl,
+                targets.len()
+            );
+            if let Ok(ok) = multi_socket_matrix_punch(
+                session_id,
+                is_initiator,
+                Some(local_v4.clone()),
+                &targets,
+                sock_count,
+                targets.len(),
+                pre_punch_ttl,
+                total_window,
+                strategy,
+            )
+            .await
+            {
+                return Ok(ok);
+            }
         }
         return Err(anyhow!("[{}] timed out after {}s", strategy, total_window.as_secs()));
     }
@@ -476,6 +558,30 @@ pub async fn punch_hole(
         .await
         {
             return Ok(ok);
+        }
+    }
+
+    // Stage 6D: RFC 5382 TCP Simultaneous Open probe (auxiliary firewall-state opener for strict CGNAT)
+    if let Some(rp) = remote_profile.last_public_port {
+        let tcp_target = SocketAddr::new(IpAddr::V4(remote_ip), rp);
+        if tcp_simultaneous_open_probe(session_id, tcp_target, Duration::from_millis(1200)).await {
+            info!(
+                "Stage 6D (TCP-SimOpen): RFC 5382 TCP simultaneous open succeeded to {} -> retrying fast UDP lock!",
+                tcp_target
+            );
+            if let Ok(ok) = single_socket_punch(
+                session_id,
+                is_initiator,
+                local_v4.clone(),
+                &[tcp_target],
+                0,
+                Duration::from_millis(1200),
+                "TCP-Assisted-UDP-Direct",
+            )
+            .await
+            {
+                return Ok(ok);
+            }
         }
     }
 
@@ -588,9 +694,14 @@ async fn port_preservation_strike(
     overall_timeout: Duration,
 ) -> Result<PunchSuccess> {
     let strategy = "PortPreservation-Strike";
-    let mut ports = Vec::with_capacity(port_count);
+    let mut ports = Vec::with_capacity(port_count + 6);
+    // Prioritize well-known UDP service ports (QUIC 443, IPsec NAT-T 4500/500, STUN 3478, NTP 123, DNS 53)
+    // which many enterprise firewalls & CGNATs treat with looser EIM / Port-Preservation rules.
+    for &wk in &[443u16, 4500, 3478, 500, 123, 53] {
+        ports.push(wk);
+    }
     let mut state = session_id ^ 0x9e37_79b9_7f4a_7c15;
-    while ports.len() < port_count {
+    while ports.len() < port_count + 6 {
         // SplitMix64 deterministic PRNG so both peers pick the exact same port set
         state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = state;
@@ -1048,4 +1159,34 @@ async fn multi_socket_matrix_punch(
         }
         _ => Err(anyhow!("[{}] no collision within wave timeout", strategy)),
     }
+}
+
+/// RFC 5382 TCP Simultaneous Open auxiliary probe:
+/// Binds a reusable local TCP port derived deterministically from `session_id` and attempts
+/// simultaneous outbound TCP connect to the peer's public endpoint.
+async fn tcp_simultaneous_open_probe(
+    session_id: u64,
+    remote_target: SocketAddr,
+    probe_timeout: Duration,
+) -> bool {
+    let shared_port = 24000u16 + (session_id % 30000) as u16;
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), shared_port);
+    let sock = match Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = sock.set_reuse_address(true);
+    #[cfg(unix)]
+    {
+        let _ = sock.set_reuse_port(true);
+    }
+    let _ = sock.set_nonblocking(true);
+    if sock.bind(&bind_addr.into()).is_err() {
+        return false;
+    }
+    let std_listener_or_stream = tokio::net::TcpSocket::from_std_stream(sock.into());
+    matches!(
+        timeout(probe_timeout, std_listener_or_stream.connect(remote_target)).await,
+        Ok(Ok(_))
+    )
 }
