@@ -198,9 +198,53 @@ pub enum SignalMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         updated_by: Option<String>,
     },
+    /// Report this peer's NAT capability tier to Worker so Worker can priority-sort room punches.
+    PeerNatInfo {
+        #[serde(default = "default_nat_tier")]
+        nat_tier: u8,
+        #[serde(default)]
+        has_ipv6: bool,
+        #[serde(default)]
+        no_p2p_forward: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// Request a coordinated punch slot with `target` peer from Worker's priority scheduler.
+    PunchRequest {
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// Worker grants both peers an exclusive synchronized punch slot (highest-priority pairs first).
+    PunchGrant {
+        peer_id: String,
+        #[serde(default)]
+        priority: i32,
+        #[serde(default)]
+        queue_remaining: usize,
+    },
+    /// Notify Worker that a granted punch round finished so the next priority pair starts immediately.
+    PunchDone {
+        peer_id: String,
+        #[serde(default)]
+        success: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// Worker broadcasts currently active punching pairs (e.g. "10.66.0.1 ↔ 10.66.0.4") and queue size.
+    PunchStatus {
+        #[serde(default)]
+        active_pairs: Vec<String>,
+        #[serde(default)]
+        waiting_count: usize,
+    },
 }
 
 fn default_room_max_hops() -> u8 {
+    5
+}
+
+fn default_nat_tier() -> u8 {
     5
 }
 

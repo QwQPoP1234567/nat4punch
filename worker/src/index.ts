@@ -9,6 +9,23 @@ interface PeerAttachment {
   joinedAt: number;
   lastSeen: number;
   noP2pForward?: boolean;
+  /** 0=Cone+IPv6, 1=Cone, 2=SeqNAT4, 3=PBA-NAT4, 4=RandomNAT4, 5=Unknown */
+  natTier?: number;
+  hasIpv6?: boolean;
+}
+
+interface PendingPunch {
+  pairKey: string;
+  a: string;
+  b: string;
+  createdAt: number;
+}
+
+interface ActivePunch {
+  pairKey: string;
+  a: string;
+  b: string;
+  grantedAt: number;
 }
 
 interface RoomConfig {
@@ -93,9 +110,163 @@ export class PunchRoom implements DurableObject {
   private state: DurableObjectState;
   /** Latest Link-State `direct_neighbors` JSON per peerId for instant 5-hop Mesh bootstrap. */
   private neighborCache: Map<string, string> = new Map();
+  /** Signaling-coordinated priority punch queue (prevents newly joined peer from being bombarded). */
+  private pendingPunches: Map<string, PendingPunch> = new Map();
+  private activePunches: Map<string, ActivePunch> = new Map();
 
   constructor(state: DurableObjectState) {
     this.state = state;
+  }
+
+  private pairKey(a: string, b: string): string {
+    return a < b ? `${a}::${b}` : `${b}::${a}`;
+  }
+
+  /**
+   * Strict environment priority (lower score = higher priority):
+   * 1. Dual IPv6 (-100)
+   * 2. Cone (relay-capable, noP2pForward=false) -> 10..15
+   * 3. Cone (noP2pForward=true) -> 20..25
+   * 4. Sequential NAT4 -> 30..35
+   * 5. PBA NAT4 -> 40..45
+   * 6. Dual Random NAT4 -> 50..55
+   */
+  private computePairPriority(attA: PeerAttachment, attB: PeerAttachment): number {
+    if (attA.hasIpv6 && attB.hasIpv6) {
+      const relayPenalty = (attA.noP2pForward ? 1 : 0) + (attB.noP2pForward ? 1 : 0);
+      return -100 + relayPenalty;
+    }
+    const tA = Math.max(1, attA.natTier ?? 5);
+    const tB = Math.max(1, attB.natTier ?? 5);
+    const minT = Math.min(tA, tB);
+    const maxT = Math.max(tA, tB);
+    if (minT === 1) {
+      // At least one side is Cone: relay-capable Cone strictly ahead of no-forward Cone
+      const coneCanRelay =
+        (tA === 1 && !attA.noP2pForward) || (tB === 1 && !attB.noP2pForward);
+      return (coneCanRelay ? 10 : 20) + maxT;
+    }
+    return (minT + 1) * 10 + maxT;
+  }
+
+  private broadcastPunchStatus(
+    byId: Map<string, { ws: WebSocket; att: PeerAttachment }>
+  ): void {
+    const activePairs: string[] = [];
+    for (const act of this.activePunches.values()) {
+      const ipA = byId.get(act.a)?.att.virtualIp ?? act.a;
+      const ipB = byId.get(act.b)?.att.virtualIp ?? act.b;
+      activePairs.push(`${ipA} ↔ ${ipB}`);
+    }
+    const msg = JSON.stringify({
+      type: "punch_status",
+      active_pairs: activePairs,
+      waiting_count: this.pendingPunches.size,
+    });
+    for (const { ws } of byId.values()) {
+      try {
+        ws.send(msg);
+      } catch {}
+    }
+  }
+
+  private clearPeerFromScheduler(peerId: string): void {
+    for (const [k, item] of this.pendingPunches.entries()) {
+      if (item.a === peerId || item.b === peerId) this.pendingPunches.delete(k);
+    }
+    for (const [k, item] of this.activePunches.entries()) {
+      if (item.a === peerId || item.b === peerId) this.activePunches.delete(k);
+    }
+  }
+
+  /**
+   * Grant exclusive punch slots to the highest-priority non-overlapping pairs.
+   * Guarantees every peer only punches 1 remote peer at a time (zero bombardment!).
+   */
+  private schedulePunches(): void {
+    const now = Date.now();
+    const sockets = this.state.getWebSockets();
+    const byId = new Map<string, { ws: WebSocket; att: PeerAttachment }>();
+    for (const ws of sockets) {
+      const att = ws.deserializeAttachment() as PeerAttachment | null;
+      if (att) byId.set(att.peerId, { ws, att });
+    }
+
+    // Expire stale active grants (>45s) or grants involving disconnected peers
+    for (const [k, act] of this.activePunches.entries()) {
+      if (now - act.grantedAt > 45_000 || !byId.has(act.a) || !byId.has(act.b)) {
+        this.activePunches.delete(k);
+      }
+    }
+
+    // Clean up pending entries for disconnected peers
+    const candidates: Array<{ item: PendingPunch; priority: number }> = [];
+    for (const [k, item] of this.pendingPunches.entries()) {
+      const pa = byId.get(item.a);
+      const pb = byId.get(item.b);
+      if (!pa || !pb) {
+        this.pendingPunches.delete(k);
+        continue;
+      }
+      if (this.activePunches.has(k)) {
+        this.pendingPunches.delete(k);
+        continue;
+      }
+      candidates.push({
+        item,
+        priority: this.computePairPriority(pa.att, pb.att),
+      });
+    }
+
+    // Sort by priority ascending (easiest/best hub first), tie-break by FIFO
+    candidates.sort((x, y) => x.priority - y.priority || x.item.createdAt - y.item.createdAt);
+
+    const busy = new Set<string>();
+    for (const act of this.activePunches.values()) {
+      busy.add(act.a);
+      busy.add(act.b);
+    }
+
+    for (const { item, priority } of candidates) {
+      if (busy.has(item.a) || busy.has(item.b)) continue;
+      const pa = byId.get(item.a);
+      const pb = byId.get(item.b);
+      if (!pa || !pb) continue;
+
+      this.pendingPunches.delete(item.pairKey);
+      this.activePunches.set(item.pairKey, {
+        pairKey: item.pairKey,
+        a: item.a,
+        b: item.b,
+        grantedAt: now,
+      });
+      busy.add(item.a);
+      busy.add(item.b);
+
+      const remaining = this.pendingPunches.size;
+      try {
+        pa.ws.send(
+          JSON.stringify({
+            type: "punch_grant",
+            peer_id: item.b,
+            priority,
+            queue_remaining: remaining,
+          })
+        );
+      } catch {}
+      try {
+        pb.ws.send(
+          JSON.stringify({
+            type: "punch_grant",
+            peer_id: item.a,
+            priority,
+            queue_remaining: remaining,
+          })
+        );
+      } catch {}
+    }
+
+    this.broadcastPunchStatus(byId);
   }
 
   private buildRoster(
@@ -158,6 +329,7 @@ export class PunchRoom implements DurableObject {
       }
       if (item.info) {
         this.neighborCache.delete(item.info.peerId);
+        this.clearPeerFromScheduler(item.info.peerId);
         const leftMsg = JSON.stringify({
           type: "peer_left",
           peer_id: item.info.peerId,
@@ -175,6 +347,7 @@ export class PunchRoom implements DurableObject {
 
     if (stale.length > 0) {
       this.broadcastRoster(alive);
+      this.schedulePunches();
     }
 
     return alive;
@@ -419,6 +592,38 @@ export class PunchRoom implements DurableObject {
             }
             return;
           }
+          if (parsed.type === "peer_nat_info" && sender) {
+            const rawTier = Number(parsed.nat_tier ?? 5);
+            sender.natTier = Number.isFinite(rawTier) ? Math.max(0, Math.min(5, Math.round(rawTier))) : 5;
+            sender.hasIpv6 = Boolean(parsed.has_ipv6);
+            if (typeof parsed.no_p2p_forward === "boolean") {
+              sender.noP2pForward = parsed.no_p2p_forward;
+            }
+            ws.serializeAttachment(sender);
+            this.schedulePunches();
+            return;
+          }
+          if (parsed.type === "punch_request" && sender && typeof parsed.target === "string" && parsed.target.length > 0) {
+            if (parsed.target !== sender.peerId) {
+              const pk = this.pairKey(sender.peerId, parsed.target);
+              if (!this.activePunches.has(pk) && !this.pendingPunches.has(pk)) {
+                this.pendingPunches.set(pk, {
+                  pairKey: pk,
+                  a: sender.peerId < parsed.target ? sender.peerId : parsed.target,
+                  b: sender.peerId < parsed.target ? parsed.target : sender.peerId,
+                  createdAt: Date.now(),
+                });
+              }
+              this.schedulePunches();
+            }
+            return;
+          }
+          if (parsed.type === "punch_done" && sender && typeof parsed.peer_id === "string" && parsed.peer_id.length > 0) {
+            const pk = this.pairKey(sender.peerId, parsed.peer_id);
+            this.activePunches.delete(pk);
+            this.schedulePunches();
+            return;
+          }
           if (parsed.type === "peer_config" && sender) {
             sender.noP2pForward = Boolean(parsed.no_p2p_forward);
             ws.serializeAttachment(sender);
@@ -562,6 +767,7 @@ export class PunchRoom implements DurableObject {
     if (!replaced) {
       if (info?.peerId) {
         this.neighborCache.delete(info.peerId);
+        this.clearPeerFromScheduler(info.peerId);
       }
       for (const peer of sockets) {
         try {
@@ -578,6 +784,7 @@ export class PunchRoom implements DurableObject {
       }
     }
     this.broadcastRoster(sockets);
+    this.schedulePunches();
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {

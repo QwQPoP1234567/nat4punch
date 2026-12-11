@@ -47,6 +47,7 @@ pub struct MeshOptions {
 
 #[derive(Clone)]
 enum PeerRoute {
+    Queued,
     Punching,
     Relay,
     DirectUdp {
@@ -107,6 +108,19 @@ fn apply_preset_to_punch_cfg(cfg: &mut PunchConfig, preset: &str) {
 
 fn is_no_p2p_forward(local: &AtomicBool, room_all: &AtomicBool) -> bool {
     local.load(AtomicOrdering::Relaxed) || room_all.load(AtomicOrdering::Relaxed)
+}
+
+fn nat_profile_tier(p: &NatProfile) -> (u8, bool) {
+    let has_v6 = p.public_ipv6.is_some();
+    let tier = match p.nat_type {
+        crate::protocol::NatType::Cone => 1,
+        crate::protocol::NatType::SymmetricEasyInc { .. }
+        | crate::protocol::NatType::SymmetricEasyDec { .. } => 2,
+        crate::protocol::NatType::SymmetricPortBlock { .. } => 3,
+        crate::protocol::NatType::SymmetricRandom => 4,
+        crate::protocol::NatType::Unknown => 5,
+    };
+    (tier, has_v6)
 }
 
 #[derive(Clone, Debug)]
@@ -392,6 +406,37 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
         from: Some(my_peer_id.clone()),
     }) {
         let _ = ws_tx.send(Message::Text(json));
+    }
+
+    // Perform 1 fast initial NAT probe & report our NAT tier to Worker so its priority scheduler
+    // always pairs Cone/IPv6/relay-capable hubs FIRST and prevents new peers from being bombarded!
+    if let Ok(init_sock_v4) = bind_reusable_udp("0.0.0.0:0".parse().unwrap()) {
+        let init_sock_v6 = if !opts.punch_cfg.disable_ipv6 {
+            bind_reusable_udp("[::]:0".parse().unwrap()).ok()
+        } else {
+            None
+        };
+        let init_profile = build_nat_profile(
+            &init_sock_v4,
+            init_sock_v6.as_ref(),
+            &opts.stun_servers,
+            !opts.punch_cfg.disable_upnp,
+        )
+        .await;
+        let (nat_tier, has_ipv6) = nat_profile_tier(&init_profile);
+        opts.app_state.status.write().await.local_nat_type = format!("{:?}", init_profile.nat_type);
+        info!(
+            "[Mesh 信令排序] 本机初始 NAT 画像已上报 Worker: type={:?}, tier={}, ipv6={}",
+            init_profile.nat_type, nat_tier, has_ipv6
+        );
+        if let Ok(json) = serde_json::to_string(&SignalMsg::PeerNatInfo {
+            nat_tier,
+            has_ipv6,
+            no_p2p_forward: opts.no_p2p_forward,
+            from: Some(my_peer_id.clone()),
+        }) {
+            let _ = ws_tx.send(Message::Text(json));
+        }
     }
 
     // Broadcast our current local port forwards to everyone in the room immediately
@@ -1092,6 +1137,21 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                     }
                 }
             }
+            SignalMsg::PunchStatus {
+                active_pairs,
+                waiting_count,
+            } => {
+                let mut st = opts.app_state.status.write().await;
+                st.active_punch_pairs = active_pairs;
+                st.waiting_punch_count = waiting_count;
+            }
+            SignalMsg::PunchGrant { ref peer_id, .. } => {
+                if let Some(&vip) = id_to_ip.read().await.get(peer_id) {
+                    if let Some(state) = peers.read().await.get(&vip) {
+                        let _ = state.sig_tx.send(msg);
+                    }
+                }
+            }
             SignalMsg::Profile { ref from, .. }
             | SignalMsg::PunchReady { ref from, .. }
             | SignalMsg::PunchResult { ref from, .. } => {
@@ -1204,6 +1264,7 @@ fn route_display(route: &PeerRoute) -> (&'static str, String) {
             ..
         } => ("DIRECT", format!("{} -> {}", strategy, peer_addr)),
         PeerRoute::Relay => ("RELAY", "Cloudflare Worker WSS".to_string()),
+        PeerRoute::Queued => ("QUEUED", "等待信令优先级排队...".to_string()),
         PeerRoute::Punching => ("PUNCHING", "正在执行 NAT4 打洞...".to_string()),
         PeerRoute::Failed(reason) => ("FAILED", reason.clone()),
     }
@@ -1247,9 +1308,14 @@ async fn sync_peers_to_app_state(
                                 "WSS-Relay".to_string(),
                                 "Worker".to_string(),
                             ),
+                            PeerRoute::Queued => (
+                                "QUEUED".to_string(),
+                                "等待信令优先级排队".to_string(),
+                                "-".to_string(),
+                            ),
                             PeerRoute::Punching => (
                                 "PUNCHING".to_string(),
-                                "NAT4 Punching".to_string(),
+                                format!("正在打通 {} ↔ {}", my_virtual_ip, p.virtual_ip),
                                 "-".to_string(),
                             ),
                             PeerRoute::Failed(reason) => {
@@ -1306,7 +1372,7 @@ async fn send_ip_packet(
                 let _ = ws_tx.send(Message::Binary(frame));
             }
         }
-        PeerRoute::Punching | PeerRoute::Failed(_) => {}
+        PeerRoute::Queued | PeerRoute::Punching | PeerRoute::Failed(_) => {}
     }
 }
 
@@ -1475,7 +1541,7 @@ async fn register_and_punch_peer(
                 route: if enable_relay {
                     PeerRoute::Relay
                 } else {
-                    PeerRoute::Punching
+                    PeerRoute::Queued
                 },
                 rtt_ms: None,
                 ping_sent: 0,
@@ -1530,6 +1596,68 @@ async fn register_and_punch_peer(
                 .await;
             }
 
+            // Request an exclusive priority-sorted punch slot from Cloudflare Worker so newly joined peers
+            // are NEVER bombarded by multiple peers simultaneously, and Cone/IPv6 hubs connect FIRST!
+            if let Some(st) = peers.write().await.get_mut(&remote_vip) {
+                if !enable_relay && !matches!(st.route, PeerRoute::DirectUdp { .. }) {
+                    st.route = PeerRoute::Queued;
+                }
+            }
+            sync_peers_to_app_state(
+                my_virtual_ip,
+                &peers,
+                &neighbor_map,
+                max_hops_atomic.load(AtomicOrdering::Relaxed),
+                &app_state,
+            )
+            .await;
+            if let Ok(json) = serde_json::to_string(&SignalMsg::PunchRequest {
+                target: remote_peer_id.clone(),
+                from: Some(my_peer_id.clone()),
+            }) {
+                let _ = ws_tx.send(Message::Text(json));
+            }
+            let mut early_remote_profile: Option<NatProfile> = None;
+            let mut waited_rounds = 0u32;
+            loop {
+                if !peers.read().await.contains_key(&remote_vip) {
+                    return;
+                }
+                match timeout(Duration::from_secs(20), sig_rx.recv()).await {
+                    Ok(Some(SignalMsg::PunchGrant {
+                        priority,
+                        queue_remaining,
+                        ..
+                    })) => {
+                        info!(
+                            "[Mesh {}] 收到 Worker 信令调度许可 (优先级={}, 队列剩余={})，开始同步打洞",
+                            remote_vip, priority, queue_remaining
+                        );
+                        break;
+                    }
+                    Ok(Some(SignalMsg::Profile { profile, .. })) => {
+                        // Backwards-compatible fast path if remote is an older client without punch_request
+                        early_remote_profile = Some(profile);
+                        break;
+                    }
+                    Ok(Some(_)) => continue,
+                    Ok(None) => return,
+                    Err(_) => {
+                        waited_rounds += 1;
+                        if waited_rounds >= 3 {
+                            // Safety fallback if connected to a legacy signaling server without scheduler
+                            break;
+                        }
+                        if let Ok(json) = serde_json::to_string(&SignalMsg::PunchRequest {
+                            target: remote_peer_id.clone(),
+                            from: Some(my_peer_id.clone()),
+                        }) {
+                            let _ = ws_tx.send(Message::Text(json));
+                        }
+                    }
+                }
+            }
+
             // Acquire global punch semaphore so only 1 peer blasts NAT sockets at a time
             // (prevents CGNAT/router conntrack exhaustion, STUN Unknown failures & WS drops)
             let _punch_permit = match punch_sem.acquire().await {
@@ -1539,6 +1667,19 @@ async fn register_and_punch_peer(
             if !peers.read().await.contains_key(&remote_vip) {
                 return;
             }
+            if let Some(st) = peers.write().await.get_mut(&remote_vip) {
+                if !enable_relay {
+                    st.route = PeerRoute::Punching;
+                }
+            }
+            sync_peers_to_app_state(
+                my_virtual_ip,
+                &peers,
+                &neighbor_map,
+                max_hops_atomic.load(AtomicOrdering::Relaxed),
+                &app_state,
+            )
+            .await;
 
             // Drain any stale signaling messages from a previous attempt
             while sig_rx.try_recv().is_ok() {}
@@ -1580,6 +1721,15 @@ async fn register_and_punch_peer(
                 }
             } else {
                 last_good_profile = Some(local_profile.clone());
+                let (nat_tier, has_ipv6) = nat_profile_tier(&local_profile);
+                if let Ok(json) = serde_json::to_string(&SignalMsg::PeerNatInfo {
+                    nat_tier,
+                    has_ipv6,
+                    no_p2p_forward: is_no_p2p_forward(&local_no_fwd, &room_no_fwd_all),
+                    from: Some(my_peer_id.clone()),
+                }) {
+                    let _ = ws_tx.send(Message::Text(json));
+                }
             }
             info!(
                 "[Mesh {}] 本机 NAT 探测完成 (第{}轮, 累积样本={}): type={:?}, ipv4={:?}:{:?}, ipv6={:?}",
@@ -1603,39 +1753,51 @@ async fn register_and_punch_peer(
                 let _ = ws_tx.send(Message::Text(json));
             }
 
-            let mut remote_profile: NatProfile = match timeout(Duration::from_secs(20), async {
-                while let Some(msg) = sig_rx.recv().await {
-                    if let SignalMsg::Profile { profile, .. } = msg {
-                        return Some(profile);
-                    }
-                }
-                None
-            })
-            .await
-            {
-                Ok(Some(p)) => p,
-                _ => {
-                    // NEVER evict online peers locally — Cloudflare Worker (PeerLeft / 5s PeersSync) is the single source of truth!
-                    warn!(
-                        "[Mesh {}] 等待对端 {} 的 Profile 超时 (20s，对端可能正忙于打洞)，6s 后重试",
-                        remote_vip, remote_peer_id
-                    );
-                    if let Some(st) = peers.write().await.get_mut(&remote_vip) {
-                        if !enable_relay {
-                            st.route = PeerRoute::Failed("等待对端同步(6s后重试)".to_string());
+            let mut remote_profile: NatProfile = if let Some(p) = early_remote_profile.take() {
+                p
+            } else {
+                match timeout(Duration::from_secs(20), async {
+                    while let Some(msg) = sig_rx.recv().await {
+                        if let SignalMsg::Profile { profile, .. } = msg {
+                            return Some(profile);
                         }
                     }
-                    sync_peers_to_app_state(
-                        my_virtual_ip,
-                        &peers,
-                        &neighbor_map,
-                        max_hops_atomic.load(AtomicOrdering::Relaxed),
-                        &app_state,
-                    )
-                    .await;
-                    drop(_punch_permit);
-                    let _ = timeout(Duration::from_secs(6), sig_rx.recv()).await;
-                    continue;
+                    None
+                })
+                .await
+                {
+                    Ok(Some(p)) => p,
+                    _ => {
+                        // Release Worker scheduler slot immediately on timeout
+                        if let Ok(json) = serde_json::to_string(&SignalMsg::PunchDone {
+                            peer_id: remote_peer_id.clone(),
+                            success: false,
+                            from: Some(my_peer_id.clone()),
+                        }) {
+                            let _ = ws_tx.send(Message::Text(json));
+                        }
+                        // NEVER evict online peers locally — Cloudflare Worker (PeerLeft / 5s PeersSync) is the single source of truth!
+                        warn!(
+                            "[Mesh {}] 等待对端 {} 的 Profile 超时 (20s，对端可能正忙于打洞)，6s 后重试",
+                            remote_vip, remote_peer_id
+                        );
+                        if let Some(st) = peers.write().await.get_mut(&remote_vip) {
+                            if !enable_relay {
+                                st.route = PeerRoute::Failed("等待对端同步(6s后重试)".to_string());
+                            }
+                        }
+                        sync_peers_to_app_state(
+                            my_virtual_ip,
+                            &peers,
+                            &neighbor_map,
+                            max_hops_atomic.load(AtomicOrdering::Relaxed),
+                            &app_state,
+                        )
+                        .await;
+                        drop(_punch_permit);
+                        let _ = timeout(Duration::from_secs(6), sig_rx.recv()).await;
+                        continue;
+                    }
                 }
             };
 
@@ -1691,6 +1853,13 @@ async fn register_and_punch_peer(
                     peer_rtt_ms = prtt;
                 }
                 _ => {
+                    if let Ok(json) = serde_json::to_string(&SignalMsg::PunchDone {
+                        peer_id: remote_peer_id.clone(),
+                        success: false,
+                        from: Some(my_peer_id.clone()),
+                    }) {
+                        let _ = ws_tx.send(Message::Text(json));
+                    }
                     // NEVER evict online peers locally — Cloudflare Worker (PeerLeft / 5s PeersSync) is the single source of truth!
                     warn!(
                         "[Mesh {}] 等待对端 {} 的 PunchReady 超时 (12s)，6s 后重试",
@@ -1776,8 +1945,15 @@ async fn register_and_punch_peer(
             )
             .await;
             drop(_escort_guard);
-            // Release global punch semaphore immediately after punch completes so other peers can punch!
+            // Release global punch semaphore & notify Worker scheduler immediately so next priority pair starts!
             drop(_punch_permit);
+            if let Ok(json) = serde_json::to_string(&SignalMsg::PunchDone {
+                peer_id: remote_peer_id.clone(),
+                success: punch_res.is_ok(),
+                from: Some(my_peer_id.clone()),
+            }) {
+                let _ = ws_tx.send(Message::Text(json));
+            }
 
             match punch_res {
                 Ok(success) => {

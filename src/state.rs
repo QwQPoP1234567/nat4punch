@@ -181,6 +181,10 @@ pub struct MeshStatusSnapshot {
     pub relay_enabled: bool,
     pub no_p2p_forward: bool,
     pub room_config: Option<RoomConfigSnapshot>,
+    #[serde(default)]
+    pub active_punch_pairs: Vec<String>,
+    #[serde(default)]
+    pub waiting_punch_count: usize,
     pub log_file: Option<String>,
     pub peers: Vec<PeerSnapshot>,
     pub forwards: Vec<ForwardRuleInfo>,
@@ -239,6 +243,8 @@ impl AppState {
                 relay_enabled: saved.enable_relay,
                 no_p2p_forward: saved.no_p2p_forward,
                 room_config: None,
+                active_punch_pairs: vec![],
+                waiting_punch_count: 0,
                 log_file: None,
                 peers: vec![],
                 forwards: vec![],

@@ -477,7 +477,10 @@
     <section class="card">
       <h2>
         <span>房间在线成员 &amp; 5s Ping 实时监控</span>
-        <span id="peer-count" class="pill">0 人在线</span>
+        <span style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <span id="punch-queue-badge" class="pill warn" style="display:none;"></span>
+          <span id="peer-count" class="pill">0 人在线</span>
+        </span>
       </h2>
       <div tabindex="0" role="region" aria-labelledby="peers-caption" class="table-wrapper">
         <table>
@@ -769,6 +772,7 @@
         DIRECT: 'P2P 直连',
         HOP: 'P2P 成员转发',
         RELAY: '中继转发',
+        QUEUED: '排队等待',
         PUNCHING: '打洞中...',
         FAILED: '连接失败',
         OFFLINE: '已离线',
@@ -862,6 +866,18 @@
         const hasSelf = Boolean(st.running && st.my_virtual_ip);
         const totalOnline = (hasSelf ? 1 : 0) + peers.length;
         document.getElementById('peer-count').textContent = totalOnline + ' 人在线';
+        const pqBadge = document.getElementById('punch-queue-badge');
+        const activePairs = st.active_punch_pairs || [];
+        const waitingCnt = st.waiting_punch_count || 0;
+        if (activePairs.length > 0 || waitingCnt > 0) {
+          const parts = [];
+          if (activePairs.length > 0) parts.push('正在打通: ' + activePairs.join(', '));
+          if (waitingCnt > 0) parts.push('排队等待: ' + waitingCnt + ' 对');
+          pqBadge.textContent = parts.join(' · ');
+          pqBadge.style.display = 'inline-flex';
+        } else {
+          pqBadge.style.display = 'none';
+        }
         const ptbody = document.getElementById('peers-tbody');
         const rows = [];
         if (hasSelf) {
