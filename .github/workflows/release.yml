@@ -23,13 +23,14 @@ jobs:
       - name: Package Windows ZIP
         shell: pwsh
         run: |
+          $tag = if ($env:GITHUB_REF_NAME -match '^v') { $env:GITHUB_REF_NAME } else { "v0.1.4" }
           New-Item -ItemType Directory -Force -Path dist/win | Out-Null
           Copy-Item target/release/nat4punch.exe dist/win/nat4punch.exe
-          Compress-Archive -Path dist/win/* -DestinationPath dist/nat4punch-windows-x86_64.zip -Force
+          Compress-Archive -Path dist/win/* -DestinationPath "dist/nat4punch-${tag}-windows-x86_64.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
           name: windows-dist
-          path: dist/nat4punch-windows-x86_64.zip
+          path: dist/nat4punch-*-windows-x86_64.zip
 
   build-linux-and-synology:
     name: Linux & Synology SPK (x86_64 + aarch64)
@@ -50,35 +51,37 @@ jobs:
       - name: Package Linux tarballs & Synology DSM 7 SPKs
         run: |
           mkdir -p dist/linux-x86_64 dist/linux-aarch64
-          VERSION="${GITHUB_REF_NAME#v}"
-          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then VERSION="0.1.0"; fi
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != v* ]]; then TAG="v0.1.4"; fi
+          VERSION="${TAG#v}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then VERSION="0.1.4"; fi
           chmod +x packaging/linux/install.sh packaging/synology/build_spk.sh
 
           # Linux x86_64
           cp target/x86_64-unknown-linux-musl/release/nat4punch dist/linux-x86_64/
           cp packaging/linux/nat4punch.service packaging/linux/install.sh dist/linux-x86_64/
-          tar -C dist/linux-x86_64 -czf dist/nat4punch-linux-x86_64.tar.gz .
+          tar -C dist/linux-x86_64 -czf "dist/nat4punch-${TAG}-linux-x86_64.tar.gz" .
 
           # Linux aarch64
           cp target/aarch64-unknown-linux-musl/release/nat4punch dist/linux-aarch64/
           cp packaging/linux/nat4punch.service packaging/linux/install.sh dist/linux-aarch64/
-          tar -C dist/linux-aarch64 -czf dist/nat4punch-linux-aarch64.tar.gz .
+          tar -C dist/linux-aarch64 -czf "dist/nat4punch-${TAG}-linux-aarch64.tar.gz" .
 
           # Synology DSM 7 SPK (x86_64 & armv8)
           ./packaging/synology/build_spk.sh \
             target/x86_64-unknown-linux-musl/release/nat4punch \
-            x86_64 "$VERSION" "dist/nat4punch-synology-x86_64.spk"
+            x86_64 "$VERSION" "dist/nat4punch-${TAG}-synology-x86_64.spk"
           ./packaging/synology/build_spk.sh \
             target/aarch64-unknown-linux-musl/release/nat4punch \
-            armv8 "$VERSION" "dist/nat4punch-synology-armv8.spk"
+            armv8 "$VERSION" "dist/nat4punch-${TAG}-synology-armv8.spk"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-synology-dist
           path: |
-            dist/nat4punch-linux-x86_64.tar.gz
-            dist/nat4punch-linux-aarch64.tar.gz
-            dist/nat4punch-synology-x86_64.spk
-            dist/nat4punch-synology-armv8.spk
+            dist/nat4punch-*-linux-x86_64.tar.gz
+            dist/nat4punch-*-linux-aarch64.tar.gz
+            dist/nat4punch-*-synology-x86_64.spk
+            dist/nat4punch-*-synology-armv8.spk
 
   build-android:
     name: Android APK (arm64-v8a + armeabi-v7a)
@@ -106,11 +109,13 @@ jobs:
       - name: Stage APK artifact
         run: |
           mkdir -p dist
-          cp android/app/build/outputs/apk/release/app-release.apk dist/nat4punch-android.apk
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != v* ]]; then TAG="v0.1.4"; fi
+          cp android/app/build/outputs/apk/release/app-release.apk "dist/nat4punch-${TAG}-android.apk"
       - uses: actions/upload-artifact@v4
         with:
           name: android-dist
-          path: dist/nat4punch-android.apk
+          path: dist/nat4punch-*-android.apk
 
   publish-release:
     name: Publish GitHub Release
@@ -135,10 +140,10 @@ jobs:
             ### 下载对应平台安装包
             | 平台 | 文件 | 说明 |
             | :--- | :--- | :--- |
-            | **Windows (x64)** | `nat4punch-windows-x86_64.zip` | 解压后右键以管理员身份运行 `nat4punch.exe`，自动打开一体化控制台 |
-            | **Linux (x64)** | `nat4punch-linux-x86_64.tar.gz` | 静态二进制 + systemd 服务 + `install.sh` 一键安装 |
-            | **Linux (ARM64)** | `nat4punch-linux-aarch64.tar.gz` | 适用于树莓派 / ARM 服务器 / 软路由 |
-            | **群晖 DSM 7 (x64)** | `nat4punch-synology-x86_64.spk` | 套件中心 → 手动安装，桌面图标直达控制台 (`:17080`) |
-            | **群晖 DSM 7 (ARMv8)** | `nat4punch-synology-armv8.spk` | 适用于 ARM64 群晖机型 |
-            | **Android** | `nat4punch-android.apk` | 原生 `VpnService` 免 Root + 内嵌一体化控制台 |
+            | **Windows (x64)** | `nat4punch-${{ github.ref_name }}-windows-x86_64.zip` | 解压后右键以管理员身份运行 `nat4punch.exe`，自动打开一体化控制台 |
+            | **Linux (x64)** | `nat4punch-${{ github.ref_name }}-linux-x86_64.tar.gz` | 静态二进制 + systemd 服务 + `install.sh` 一键安装 |
+            | **Linux (ARM64)** | `nat4punch-${{ github.ref_name }}-linux-aarch64.tar.gz` | 适用于树莓派 / ARM 服务器 / 软路由 |
+            | **群晖 DSM 7 (x64)** | `nat4punch-${{ github.ref_name }}-synology-x86_64.spk` | 套件中心 → 手动安装，桌面图标直达控制台 (`:17080`) |
+            | **群晖 DSM 7 (ARMv8)** | `nat4punch-${{ github.ref_name }}-synology-armv8.spk` | 适用于 ARM64 群晖机型 |
+            | **Android** | `nat4punch-${{ github.ref_name }}-android.apk` | 原生 `VpnService` 免 Root + 内嵌一体化控制台 |
           files: artifacts/*
