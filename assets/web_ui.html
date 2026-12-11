@@ -25,6 +25,8 @@
       --warn-dark: #fbbf24;
       --err-light: #b91c1c;
       --err-dark: #f87171;
+      --hop-light: #7c3aed;
+      --hop-dark: #c084fc;
 
       --bg: var(--bg-light);
       --card: var(--card-light);
@@ -35,6 +37,7 @@
       --ok: var(--ok-light);
       --warn: var(--warn-light);
       --err: var(--err-light);
+      --hop: var(--hop-light);
       --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
       color-scheme: light dark;
       accent-color: var(--accent);
@@ -51,6 +54,7 @@
         --ok: var(--ok-dark);
         --warn: var(--warn-dark);
         --err: var(--err-dark);
+        --hop: var(--hop-dark);
       }
     }
 
@@ -65,6 +69,7 @@
         --ok: light-dark(var(--ok-light), var(--ok-dark));
         --warn: light-dark(var(--warn-light), var(--warn-dark));
         --err: light-dark(var(--err-light), var(--err-dark));
+        --hop: light-dark(var(--hop-light), var(--hop-dark));
       }
     }
 
@@ -458,25 +463,138 @@
       }
     }
 
-    @media (max-width: 640px) {
-      header { padding: 0.75rem 0.9rem; gap: 0.45rem; }
-      header h1 { font-size: 1.05rem; }
-      #log-file-badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.72rem; }
-      main { padding: 0.75rem; gap: 0.75rem; }
+    .mobile-tabbar {
+      display: none;
+    }
+
+    .floating-toast {
+      position: fixed;
+      inset-block-end: 1.25rem;
+      inset-inline-start: 50%;
+      transform: translateX(-50%) translateY(120%);
+      z-index: 60;
+      max-inline-size: min(440px, calc(100dvw - 2rem));
+      padding-block: 0.55rem;
+      padding-inline: 1rem;
+      border-radius: 999px;
+      background: var(--text);
+      color: var(--bg);
+      font-size: 0.84rem;
+      font-weight: 600;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+      opacity: 0;
+      pointer-events: none;
+      transition: transform 0.22s ease, opacity 0.22s ease;
+    }
+    .floating-toast.show {
+      transform: translateX(-50%) translateY(0);
+      opacity: 1;
+    }
+    .floating-toast.err {
+      background: var(--err);
+      color: #fff;
+    }
+
+    @media (max-width: 768px) {
+      header { padding-block: 0.65rem; padding-inline: 0.85rem; gap: 0.45rem; }
+      header h1 { font-size: 1.02rem; }
+      #log-file-badge { display: none; }
+      main {
+        padding-block: 0.7rem calc(5.2rem + env(safe-area-inset-bottom, 0px));
+        padding-inline: 0.7rem;
+        gap: 0.75rem;
+      }
+      /* Mobile functional tab partitioning: only show active tab sections */
+      [data-tab] { display: none !important; }
+      body[data-mobile-tab="monitor"] [data-tab="monitor"] { display: block !important; }
+      body[data-mobile-tab="monitor"] .stats-grid[data-tab="monitor"] { display: grid !important; }
+      body[data-mobile-tab="connect"] [data-tab="connect"] { display: block !important; }
+      body[data-mobile-tab="forward"] [data-tab="forward"] { display: block !important; }
+      body[data-mobile-tab="logs"] [data-tab="logs"] { display: block !important; }
+
       .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.55rem; }
       .stat-card { padding: 0.65rem 0.75rem; }
       .stat-label { font-size: 0.74rem; }
-      .stat-val { font-size: 0.9rem; }
+      .stat-val { font-size: 0.88rem; }
       .card { padding: 0.85rem; border-radius: 10px; }
-      .card h2 { flex-wrap: wrap; font-size: 0.96rem; margin-bottom: 0.65rem; }
+      .card h2 { flex-wrap: wrap; font-size: 0.96rem; margin-block-end: 0.65rem; }
       .form-grid { grid-template-columns: 1fr; gap: 0.6rem; }
-      input[type="text"], input[type="password"], select { font-size: 16px; min-height: 42px; }
+      input[type="text"], input[type="password"], select { font-size: 16px; min-block-size: 42px; }
       .checks { flex-direction: column; gap: 0.55rem; }
       .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; }
-      .actions button.primary { grid-column: 1 / -1; min-height: 44px; }
-      .actions button { min-height: 40px; padding: 0.5rem 0.6rem; }
-      .table-wrapper { max-block-size: none; }
-      .log-box { height: 210px; font-size: 0.74rem; }
+      .actions button.primary { grid-column: 1 / -1; min-block-size: 44px; }
+      .actions button { min-block-size: 40px; padding: 0.5rem 0.6rem; }
+      /* Critical mobile scroll fix: remove nested scroll container so touch swipes scroll the page natively */
+      .table-wrapper {
+        overflow: visible;
+        max-block-size: none;
+        overscroll-behavior: auto;
+        scrollbar-gutter: auto;
+        border: none;
+        border-radius: 0;
+        touch-action: pan-y;
+      }
+      tbody tr {
+        margin-inline: 0;
+        margin-block: 0 0.65rem;
+        inline-size: 100%;
+      }
+      .log-box { block-size: calc(100dvh - 15.5rem); min-block-size: 260px; font-size: 0.74rem; }
+
+      .floating-toast {
+        inset-block-end: calc(4.6rem + env(safe-area-inset-bottom, 0px));
+      }
+
+      .mobile-tabbar {
+        position: fixed;
+        inset-block-end: 0;
+        inset-inline: 0;
+        z-index: 50;
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        background: var(--card);
+        border-block-start: 1px solid var(--border);
+        padding-block: 0.35rem calc(0.35rem + env(safe-area-inset-bottom, 0px));
+        box-shadow: 0 -4px 18px rgba(0, 0, 0, 0.08);
+      }
+      .mobile-tabbar button {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 0.15rem;
+        padding-block: 0.28rem;
+        padding-inline: 0.25rem;
+        border: none;
+        border-radius: 0;
+        background: transparent;
+        color: var(--muted);
+        font-size: 0.72rem;
+        font-weight: 600;
+        min-block-size: 46px;
+      }
+      .mobile-tabbar button svg {
+        inline-size: 20px;
+        block-size: 20px;
+        stroke: currentColor;
+        fill: none;
+        stroke-width: 1.9;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      .mobile-tabbar button[aria-selected="true"] {
+        color: var(--accent);
+      }
+      .mobile-tabbar button[aria-selected="true"]::before {
+        content: "";
+        position: absolute;
+        inset-block-start: -0.35rem;
+        inset-inline: 22%;
+        block-size: 2.5px;
+        border-radius: 999px;
+        background: var(--accent);
+      }
     }
 
     .log-box {
@@ -522,7 +640,7 @@
     .update-banner-sub { font-size: 0.78rem; color: var(--muted); margin-top: 0.15rem; }
   </style>
 </head>
-<body>
+<body data-mobile-tab="monitor">
   <header>
     <h1>
       nat4punch 控制台
@@ -546,7 +664,7 @@
         <button class="sm" onclick="document.getElementById('update-banner').classList.remove('show')">稍后</button>
       </div>
     </div>
-    <section class="stats-grid" aria-label="核心状态指标">
+    <section class="stats-grid" data-tab="monitor" aria-label="核心状态指标">
       <div class="stat-card">
         <div class="stat-label">本机虚拟 IP</div>
         <div class="stat-val" id="st-vip">-</div>
@@ -565,7 +683,7 @@
       </div>
     </section>
 
-    <section class="card">
+    <section class="card" data-tab="connect">
       <h2>
         <span>房间与加密组网配置</span>
         <span id="msg-toast" class="toast"></span>
@@ -620,7 +738,7 @@
       <div id="room-cfg-hint" style="display:none;margin-top:8px;font-size:12px;color:var(--muted);"></div>
     </section>
 
-    <section class="card">
+    <section class="card" data-tab="monitor">
       <h2>
         <span>房间在线成员 &amp; 5s Ping 实时监控</span>
         <span style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -652,7 +770,7 @@
       </div>
     </section>
 
-    <details class="card disclosure-card" id="topo-card">
+    <details class="card disclosure-card" id="topo-card" data-tab="monitor">
       <summary>
         <span>网络拓扑图 (点击展开)</span>
         <span class="summary-meta">
@@ -664,13 +782,14 @@
         <div class="topo-legend">
           <span class="topo-legend-item" style="color:var(--ok)"><span class="topo-swatch"></span>同局域网直连 (LAN)</span>
           <span class="topo-legend-item" style="color:var(--accent)"><span class="topo-swatch"></span>公网 P2P 直连 (WAN)</span>
-          <span class="topo-legend-item" style="color:var(--warn)"><span class="topo-swatch" style="border-top-style:dashed;"></span>正在打洞</span>
+          <span class="topo-legend-item" style="color:var(--hop)"><span class="topo-swatch" style="border-top-style:dashed;"></span>P2P 转发路径 (经由中转节点→目标)</span>
+          <span class="topo-legend-item" style="color:var(--warn)"><span class="topo-swatch" style="border-top-style:dotted;"></span>正在打洞</span>
           <span style="margin-inline-start:auto;">跳数范围内已覆盖的成员自动免打洞</span>
         </div>
       </div>
     </details>
 
-    <section class="card">
+    <section class="card" data-tab="forward">
       <h2>
         <span>端口转发管理 (支持 虚拟局域网 ↔ 本地局域网 双向转发)</span>
         <span id="fwd-toast" class="toast"></span>
@@ -718,7 +837,7 @@
       </div>
     </section>
 
-    <section class="card">
+    <section class="card" data-tab="forward">
       <h2>
         <span>房间内所有成员的端口转发（点击链接一键访问）</span>
         <span id="room-fwd-count" class="pill">0 条服务</span>
@@ -741,7 +860,7 @@
       </div>
     </section>
 
-    <section class="card">
+    <section class="card" data-tab="logs">
       <h2><span>实时状态日志</span></h2>
       <div class="toolbar">
         <input id="log-filter" type="text" placeholder="关键词过滤日志..." style="flex:1;min-width:180px;" oninput="renderLogs()">
@@ -753,6 +872,27 @@
       <pre id="log-box" class="log-box">等待日志输出...</pre>
     </section>
   </main>
+
+  <div id="global-toast" class="floating-toast" role="status" aria-live="polite"></div>
+
+  <nav class="mobile-tabbar" role="tablist" aria-label="功能分区切换">
+    <button type="button" role="tab" data-tab-btn="monitor" aria-selected="true" onclick="switchMobileTab('monitor')">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+      <span>监控</span>
+    </button>
+    <button type="button" role="tab" data-tab-btn="connect" aria-selected="false" onclick="switchMobileTab('connect')">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>
+      <span>连接</span>
+    </button>
+    <button type="button" role="tab" data-tab-btn="forward" aria-selected="false" onclick="switchMobileTab('forward')">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h11l-3-3M17 17H6l3 3"/></svg>
+      <span>转发</span>
+    </button>
+    <button type="button" role="tab" data-tab-btn="logs" aria-selected="false" onclick="switchMobileTab('logs')">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+      <span>日志</span>
+    </button>
+  </nav>
 
   <dialog id="rename-dialog" class="modal">
     <form method="dialog" class="modal-body" onsubmit="submitRename(event)">
@@ -770,10 +910,43 @@
 
   <script>
     let allLogs = [];
+    let toastTimer = null;
+
+    function showToast(msg, isErr = false) {
+      const inlineEl = document.getElementById('msg-toast');
+      if (inlineEl) inlineEl.textContent = msg;
+      const fl = document.getElementById('global-toast');
+      if (fl) {
+        fl.textContent = msg;
+        fl.classList.toggle('err', !!isErr);
+        fl.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => fl.classList.remove('show'), 2800);
+      }
+    }
 
     function toast(msg) {
-      document.getElementById('msg-toast').textContent = msg;
+      showToast(msg, false);
     }
+
+    function switchMobileTab(tab) {
+      document.body.setAttribute('data-mobile-tab', tab);
+      try { sessionStorage.setItem('nat4punch_mobile_tab', tab); } catch (_) {}
+      document.querySelectorAll('.mobile-tabbar [data-tab-btn]').forEach(btn => {
+        btn.setAttribute('aria-selected', btn.getAttribute('data-tab-btn') === tab ? 'true' : 'false');
+      });
+      if (tab === 'logs') {
+        const box = document.getElementById('log-box');
+        if (box) box.scrollTop = box.scrollHeight;
+      }
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    }
+    try {
+      const savedTab = sessionStorage.getItem('nat4punch_mobile_tab');
+      if (savedTab && ['monitor', 'connect', 'forward', 'logs'].includes(savedTab)) {
+        switchMobileTab(savedTab);
+      }
+    } catch (_) {}
 
     async function copyIp(ip, btn) {
       try {
@@ -819,6 +992,9 @@
 
     function fillForwardTarget(vip) {
       document.getElementById('fwd-target').value = vip + ':3389';
+      if (window.matchMedia('(max-width: 768px)').matches) {
+        switchMobileTab('forward');
+      }
       document.getElementById('fwd-listen').focus();
       toast('已填入目标 ' + vip + ':3389，请按需修改端口');
     }
@@ -1338,8 +1514,11 @@
         });
       }
       const edges = st.topology_edges || [];
+      const hopPaths = st.topology_hop_paths || [];
       const sumEl = document.getElementById('topo-summary');
-      if (sumEl) sumEl.textContent = nodes.length + ' 节点 · ' + edges.length + ' 条直连';
+      if (sumEl) {
+        sumEl.textContent = nodes.length + ' 节点 · ' + edges.length + ' 条直连' + (hopPaths.length ? ' · ' + hopPaths.length + ' 条转发' : '');
+      }
 
       const card = document.getElementById('topo-card');
       if (!card || !card.open) return;
@@ -1363,8 +1542,14 @@
         });
       });
 
-      const parts = [];
-      // 1. Direct LAN & WAN edges
+      const parts = [
+        `<defs>
+          <marker id="hop-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--hop)" />
+          </marker>
+        </defs>`
+      ];
+      // 1. Direct LAN & WAN physical edges
       for (const e of edges) {
         const a = pos.get(e.from_ip), b = pos.get(e.to_ip);
         if (!a || !b) continue;
@@ -1377,25 +1562,50 @@
           parts.push(`<text x="${mx.toFixed(1)}" y="${(my + 3).toFixed(1)}" text-anchor="middle" fill="${color}" font-size="10.5" font-weight="600">${esc(label.trim())}</text>`);
         }
       }
-      // 2. Active punching dashed edges
+      // 2. Separate P2P Forwarding Paths (routed step-by-step through relaying node(s) -> target, NEVER straight to target!)
+      const relayNodeSet = new Set();
+      hopPaths.forEach((hp, pIdx) => {
+        const hops = hp.hops || [];
+        if (hops.length < 3) return;
+        for (let i = 1; i < hops.length - 1; i++) relayNodeSet.add(hops[i]);
+        const curveSign = pIdx % 2 === 0 ? 1 : -1;
+        const curveMag = 18 + Math.floor(pIdx / 2) * 10;
+        for (let i = 0; i < hops.length - 1; i++) {
+          const a = pos.get(hops[i]), b = pos.get(hops[i + 1]);
+          if (!a || !b) continue;
+          const dx = b.x - a.x, dy = b.y - a.y;
+          const len = Math.hypot(dx, dy) || 1;
+          // Trim endpoints slightly so arrowhead lands cleanly outside node card border
+          const padStart = 28, padEnd = 34;
+          const sx = a.x + (dx / len) * padStart, sy = a.y + (dy / len) * padStart;
+          const ex = b.x - (dx / len) * padEnd, ey = b.y - (dy / len) * padEnd;
+          // Perpendicular quadratic curve offset so forwarding path is clearly separated from direct physical link
+          const nx = -dy / len, ny = dx / len;
+          const qx = (sx + ex) / 2 + nx * curveMag * curveSign;
+          const qy = (sy + ey) / 2 + ny * curveMag * curveSign;
+          parts.push(`<path d="M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${qx.toFixed(1)} ${qy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}" fill="none" stroke="var(--hop)" stroke-width="2.4" stroke-dasharray="7 4" marker-end="url(#hop-arrow)" />`);
+        }
+      });
+      // 3. Active punching dotted edges
       for (const pairStr of (st.active_punch_pairs || [])) {
         const segs = pairStr.split('↔').map(s => s.trim());
         if (segs.length === 2) {
           const a = pos.get(segs[0]), b = pos.get(segs[1]);
           if (a && b) {
-            parts.push(`<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="var(--warn)" stroke-width="2" stroke-dasharray="6 4" />`);
+            parts.push(`<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="var(--warn)" stroke-width="2" stroke-dasharray="3 4" />`);
           }
         }
       }
-      // 3. Nodes
+      // 4. Nodes (highlight relaying nodes with a purple badge)
       for (const n of nodes) {
         const p = pos.get(n.ip);
-        const stroke = n.isSelf ? 'var(--accent)' : (n.mode === 'DIRECT' ? 'var(--ok)' : (n.mode === 'HOP' ? 'var(--accent)' : 'var(--border)'));
-        const sw = n.isSelf ? 3 : 2;
+        const isRelay = relayNodeSet.has(n.ip);
+        const stroke = n.isSelf ? 'var(--accent)' : (isRelay ? 'var(--hop)' : (n.mode === 'DIRECT' ? 'var(--ok)' : (n.mode === 'HOP' ? 'var(--hop)' : 'var(--border)')));
+        const sw = (n.isSelf || isRelay) ? 3 : 2;
         parts.push(`<g transform="translate(${p.x.toFixed(1)}, ${p.y.toFixed(1)})">`);
-        parts.push(`<rect x="-66" y="-26" width="132" height="52" rx="10" fill="var(--card)" stroke="${stroke}" stroke-width="${sw}" />`);
+        parts.push(`<rect x="-68" y="-26" width="136" height="52" rx="10" fill="var(--card)" stroke="${stroke}" stroke-width="${sw}" />`);
         parts.push(`<text x="0" y="-5" text-anchor="middle" fill="var(--text)" font-size="12" font-weight="700">${esc(n.name.slice(0, 14))}</text>`);
-        parts.push(`<text x="0" y="13" text-anchor="middle" fill="var(--muted)" font-size="10.5" font-family="var(--mono)">${esc(n.ip)}${n.noFwd ? ' ·不转发' : ''}</text>`);
+        parts.push(`<text x="0" y="13" text-anchor="middle" fill="var(--muted)" font-size="10.5" font-family="var(--mono)">${esc(n.ip)}${n.noFwd ? ' ·不转发' : (isRelay ? ' ·中转中' : '')}</text>`);
         parts.push(`</g>`);
       }
       svg.innerHTML = parts.join('');

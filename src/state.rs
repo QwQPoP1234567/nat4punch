@@ -184,6 +184,15 @@ pub struct TopologyEdge {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopologyHopPath {
+    pub target_ip: String,
+    /// Full ordered hop path from local node through relay node(s) to target, e.g. ["10.66.0.1","10.66.0.2","10.66.0.3"].
+    pub hops: Vec<String>,
+    #[serde(default)]
+    pub is_lan_hop: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForwardRuleInfo {
     pub id: u32,
     pub proto: String, // "tcp" | "udp"
@@ -224,6 +233,8 @@ pub struct MeshStatusSnapshot {
     pub peers: Vec<PeerSnapshot>,
     #[serde(default)]
     pub topology_edges: Vec<TopologyEdge>,
+    #[serde(default)]
+    pub topology_hop_paths: Vec<TopologyHopPath>,
     pub forwards: Vec<ForwardRuleInfo>,
     pub room_forwards: Vec<RoomForwardEntry>,
 }
@@ -286,6 +297,7 @@ impl AppState {
                 log_file: None,
                 peers: vec![],
                 topology_edges: vec![],
+                topology_hop_paths: vec![],
                 forwards: vec![],
                 room_forwards: vec![],
             }),

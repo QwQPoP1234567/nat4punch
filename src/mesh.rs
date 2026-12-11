@@ -9,7 +9,9 @@ use crate::protocol::{
     NeighborLink, PeerSummary, SignalMsg,
 };
 use crate::punch::{bind_reusable_udp, punch_hole, PunchConfig};
-use crate::state::{AppState, ControlCmd, PeerSnapshot, RoomConfigSnapshot, TopologyEdge};
+use crate::state::{
+    AppState, ControlCmd, PeerSnapshot, RoomConfigSnapshot, TopologyEdge, TopologyHopPath,
+};
 use crate::stun::{build_nat_profile, merge_nat_samples, stun_query};
 use crate::tun_dev::open_tun_device;
 use crate::tunnel::connect_signal_ws;
@@ -263,23 +265,21 @@ fn peer_loss_pct(st: &PeerState) -> f64 {
     }
 }
 
-/// Compute optimal latency+bandwidth-balanced next-hop route (up to `MAX_MESH_HOPS` = 5 hops)
-/// from `my_vip` to `dst_ip` using Dijkstra over local DIRECT links + room Link-State map.
-/// Also tracks `wan_hops` so callers can detect same-LAN forwarded shortcuts (`wan_hops <= 1`).
-fn compute_mesh_route(
+/// Compute optimal latency+bandwidth-balanced route AND full ordered hop list `[my_vip, hop1, ..., dst_ip]`.
+fn compute_mesh_route_with_path(
     my_vip: Ipv4Addr,
     peers: &HashMap<Ipv4Addr, PeerState>,
     neighbors: &HashMap<Ipv4Addr, HashMap<Ipv4Addr, EdgeMetric>>,
     dst_ip: Ipv4Addr,
     max_hops: u8,
-) -> Option<MeshRouteInfo> {
+) -> Option<(MeshRouteInfo, Vec<Ipv4Addr>)> {
     if dst_ip == my_vip || max_hops == 0 {
         return None;
     }
 
-    // Build adjacency list from local DIRECT peers + remote Link-State advertisements
     let mut heap = BinaryHeap::new();
     let mut best: HashMap<Ipv4Addr, u64> = HashMap::new();
+    let mut prev: HashMap<Ipv4Addr, Ipv4Addr> = HashMap::new();
     best.insert(my_vip, 0);
 
     for (&cand_ip, st) in peers {
@@ -297,13 +297,17 @@ fn compute_mesh_route(
         };
         let c = (metric.cost() * 100.0) as u64;
         if cand_ip == dst_ip {
-            return Some(MeshRouteInfo {
-                first_hop: cand_ip,
-                total_hops: 1,
-                wan_hops,
-            });
+            return Some((
+                MeshRouteInfo {
+                    first_hop: cand_ip,
+                    total_hops: 1,
+                    wan_hops,
+                },
+                vec![my_vip, cand_ip],
+            ));
         }
         best.insert(cand_ip, c);
+        prev.insert(cand_ip, my_vip);
         heap.push(DijkstraEntry {
             cost_x100: c,
             node: cand_ip,
@@ -315,11 +319,24 @@ fn compute_mesh_route(
 
     while let Some(cur) = heap.pop() {
         if cur.node == dst_ip {
-            return Some(MeshRouteInfo {
-                first_hop: cur.first_hop,
-                total_hops: cur.hops,
-                wan_hops: cur.wan_hops,
-            });
+            let mut path = vec![dst_ip];
+            let mut walk = dst_ip;
+            while let Some(&p) = prev.get(&walk) {
+                path.push(p);
+                if p == my_vip || path.len() > (MAX_MESH_HOPS as usize + 2) {
+                    break;
+                }
+                walk = p;
+            }
+            path.reverse();
+            return Some((
+                MeshRouteInfo {
+                    first_hop: cur.first_hop,
+                    total_hops: cur.hops,
+                    wan_hops: cur.wan_hops,
+                },
+                path,
+            ));
         }
         if cur.hops >= max_hops {
             continue;
@@ -339,6 +356,7 @@ fn compute_mesh_route(
                 let next_wan_hops = cur.wan_hops.saturating_add(if edge.is_lan { 0 } else { 1 });
                 if best.get(&next_node).map(|&b| next_cost < b).unwrap_or(true) {
                     best.insert(next_node, next_cost);
+                    prev.insert(next_node, cur.node);
                     heap.push(DijkstraEntry {
                         cost_x100: next_cost,
                         node: next_node,
@@ -352,6 +370,19 @@ fn compute_mesh_route(
     }
 
     None
+}
+
+/// Compute optimal latency+bandwidth-balanced next-hop route (up to `MAX_MESH_HOPS` = 5 hops)
+/// from `my_vip` to `dst_ip` using Dijkstra over local DIRECT links + room Link-State map.
+/// Also tracks `wan_hops` so callers can detect same-LAN forwarded shortcuts (`wan_hops <= 1`).
+fn compute_mesh_route(
+    my_vip: Ipv4Addr,
+    peers: &HashMap<Ipv4Addr, PeerState>,
+    neighbors: &HashMap<Ipv4Addr, HashMap<Ipv4Addr, EdgeMetric>>,
+    dst_ip: Ipv4Addr,
+    max_hops: u8,
+) -> Option<MeshRouteInfo> {
+    compute_mesh_route_with_path(my_vip, peers, neighbors, dst_ip, max_hops).map(|(info, _)| info)
 }
 
 /// Returns `Some(route_info)` if `dst_ip` is already reachable via P2P Mesh forwarding within
@@ -1634,9 +1665,34 @@ async fn sync_peers_to_app_state(
     let mut topo_edges: Vec<TopologyEdge> = edge_map.into_values().collect();
     topo_edges.sort_by(|a, b| a.from_ip.cmp(&b.from_ip).then_with(|| a.to_ip.cmp(&b.to_ip)));
 
+    // Build explicit multi-hop forwarding paths (`my_vip -> relay1 -> ... -> target_ip`) for HOP peers
+    let mut hop_paths: Vec<TopologyHopPath> = Vec::new();
+    for (&vip, st) in guard.iter() {
+        if matches!(st.route, PeerRoute::DirectUdp { .. }) {
+            continue;
+        }
+        if let Some((info, path)) = compute_mesh_route_with_path(
+            my_virtual_ip,
+            &guard,
+            &nb_guard,
+            vip,
+            max_hops.clamp(1, MAX_MESH_HOPS),
+        ) {
+            if path.len() >= 3 {
+                hop_paths.push(TopologyHopPath {
+                    target_ip: vip.to_string(),
+                    hops: path.into_iter().map(|ip| ip.to_string()).collect(),
+                    is_lan_hop: info.wan_hops <= 1,
+                });
+            }
+        }
+    }
+    hop_paths.sort_by(|a, b| a.target_ip.cmp(&b.target_ip));
+
     let mut st_w = app_state.status.write().await;
     st_w.peers = snaps;
     st_w.topology_edges = topo_edges;
+    st_w.topology_hop_paths = hop_paths;
 }
 
 async fn send_ip_packet(
@@ -2446,14 +2502,15 @@ async fn register_and_punch_peer(
                 }
             }
             info!(
-                "[Mesh {}] 本机 NAT 探测完成 (第{}轮, 累积样本={}): type={:?}, ipv4={:?}:{:?}, ipv6={:?}",
+                "[Mesh {}] 本机 NAT 探测完成 (第{}轮, 累积样本={}): type={:?}, ipv4={:?}:{:?}, ipv6={:?}, lan={:?}",
                 remote_vip,
                 attempt,
                 history_samples.len(),
                 local_profile.nat_type,
                 local_profile.public_ipv4,
                 local_profile.last_public_port,
-                local_profile.public_ipv6
+                local_profile.public_ipv6,
+                local_profile.local_addrs
             );
             app_state.status.write().await.local_nat_type = format!("{:?}", local_profile.nat_type);
 
@@ -2516,12 +2573,13 @@ async fn register_and_punch_peer(
             };
 
             info!(
-                "[Mesh {}] 收到对端 NAT 信息: type={:?}, ipv4={:?}:{:?}, ipv6={:?}",
+                "[Mesh {}] 收到对端 NAT 信息: type={:?}, ipv4={:?}:{:?}, ipv6={:?}, lan={:?}",
                 remote_vip,
                 remote_profile.nat_type,
                 remote_profile.public_ipv4,
                 remote_profile.last_public_port,
-                remote_profile.public_ipv6
+                remote_profile.public_ipv6,
+                remote_profile.local_addrs
             );
 
             let fresh_port = if local_profile.nat_type.is_symmetric() {

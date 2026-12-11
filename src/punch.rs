@@ -71,6 +71,40 @@ pub fn bind_reusable_udp(addr: SocketAddr) -> Result<UdpSocket> {
     Ok(UdpSocket::from_std(std_sock)?)
 }
 
+fn is_private_lan_addr(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback() || (seg0 & 0xffc0) == 0xfe80 || (seg0 & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn shares_lan_subnet(a: &[SocketAddr], b: &[SocketAddr]) -> bool {
+    for sa in a {
+        if let IpAddr::V4(va) = sa.ip() {
+            if !va.is_private() {
+                continue;
+            }
+            let oa = va.octets();
+            for sb in b {
+                if let IpAddr::V4(vb) = sb.ip() {
+                    let ob = vb.octets();
+                    // Same /24 (192.168.x.* or 10.x.y.*) or same 10.* / 172.16-31.* corporate intranet
+                    if (oa[0] == ob[0] && oa[1] == ob[1] && oa[2] == ob[2])
+                        || (oa[0] == 10 && ob[0] == 10)
+                        || (oa[0] == 172 && ob[0] == 172 && oa[1] == ob[1])
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Execute the aggressive layered NAT traversal strategy between local and remote profiles.
 /// `is_initiator` prevents split-brain socket selection in multi-socket punches:
 /// only the initiator commits a winning pair by sending `PunchAck`, and the responder
@@ -111,6 +145,121 @@ pub async fn punch_hole(
         .as_deref()
         .and_then(|s| s.parse().ok());
 
+    let same_public_ipv4 = local_profile.public_ipv4.is_some()
+        && local_profile.public_ipv4 == remote_profile.public_ipv4
+        && remote_ip_opt.map(|ip| !ip.is_loopback()).unwrap_or(false);
+
+    // Stage 0: Dedicated Same-LAN Direct Handshake (1.5s, 1 socket, ZERO WAN/NAT4 impact!).
+    // Works even when both LAN peers see different public IPv4s (CGNAT/multi-WAN/proxy) or STUN failed!
+    if !remote_profile.local_addrs.is_empty()
+        && (same_public_ipv4
+            || shares_lan_subnet(&local_profile.local_addrs, &remote_profile.local_addrs))
+    {
+        info!(
+            "Stage 0 (LAN-Direct): attempting 1.5s zero-NAT same-LAN direct handshake -> {:?}",
+            remote_profile.local_addrs
+        );
+        if let Ok(mut ok) = single_socket_punch(
+            session_id,
+            is_initiator,
+            local_v4.clone(),
+            &remote_profile.local_addrs,
+            0,
+            Duration::from_millis(1500),
+            "LAN-Direct",
+        )
+        .await
+        {
+            if is_private_lan_addr(ok.peer_addr) {
+                ok.strategy = "LAN-Direct".to_string();
+            }
+            return Ok(ok);
+        }
+    }
+
+    // Anti-Hairpin-Storm Guard:
+    // If both peers share the EXACT SAME public IPv4 (same router / LAN), NEVER launch Stage 4/5/6
+    // multi-socket NAT4 storms against our own router's public IP (which blows up router conntrack!).
+    // Only try LAN + IPv6 + 1 gentle single-socket hairpin probe.
+    if same_public_ipv4 {
+        let mut gentle_targets: Vec<SocketAddr> = remote_profile.local_addrs.clone();
+        if let (Some(rip), Some(rport)) = (remote_ip_opt, remote_profile.last_public_port) {
+            let hp = SocketAddr::new(IpAddr::V4(rip), rport);
+            if !gentle_targets.contains(&hp) {
+                gentle_targets.push(hp);
+            }
+        }
+        if !cfg.disable_upnp {
+            if let Some(upnp_t) = remote_profile.upnp_addr {
+                if !gentle_targets.contains(&upnp_t) {
+                    gentle_targets.push(upnp_t);
+                }
+            }
+        }
+        warn!(
+            "Same-LAN / Same-Public-IPv4 detected ({:?}): skipping multi-socket NAT4 storm to protect router conntrack; using gentle LAN/IPv6/single-socket probe only",
+            local_profile.public_ipv4
+        );
+        let (tx, mut rx) = mpsc::channel::<PunchSuccess>(2);
+        let mut hs = Vec::new();
+        if !gentle_targets.is_empty() {
+            let tx1 = tx.clone();
+            let s4 = local_v4.clone();
+            hs.push(tokio::spawn(async move {
+                if let Ok(mut ok) = single_socket_punch(
+                    session_id,
+                    is_initiator,
+                    s4,
+                    &gentle_targets,
+                    0,
+                    Duration::from_millis(2500),
+                    "LAN-Direct",
+                )
+                .await
+                {
+                    if is_private_lan_addr(ok.peer_addr) {
+                        ok.strategy = "LAN-Direct".to_string();
+                    }
+                    let _ = tx1.send(ok).await;
+                }
+            }));
+        }
+        if !cfg.disable_ipv6 && local_profile.public_ipv6.is_some() {
+            if let (Some(s6), Some(rv6)) = (&local_v6, remote_profile.public_ipv6) {
+                let tx2 = tx.clone();
+                let s6c = s6.clone();
+                hs.push(tokio::spawn(async move {
+                    if let Ok(ok) = single_socket_punch(
+                        session_id,
+                        is_initiator,
+                        s6c,
+                        &[rv6],
+                        0,
+                        Duration::from_millis(2500),
+                        "IPv6-Direct",
+                    )
+                    .await
+                    {
+                        let _ = tx2.send(ok).await;
+                    }
+                }));
+            }
+        }
+        drop(tx);
+        if let Some(winner) = rx.recv().await {
+            for h in hs {
+                h.abort();
+            }
+            return Ok(winner);
+        }
+        for h in hs {
+            h.abort();
+        }
+        return Err(anyhow!(
+            "[Same-LAN-Protected] 同公网IP内网直连未命中(已拦截公网多端口风暴以保护路由器，请检查两机防火墙UDP放行或AP隔离)"
+        ));
+    }
+
     // Stage 1-3.5 Parallel Fast-Path Race (saves 4-6s vs serial probing!):
     // Simultaneously race: (A) LAN + UPnP/NAT-PMP/PCP on local_v4, (B) IPv6 direct on sock_v6,
     // and (C) RFC 4787 Port Preservation + Well-Known Service Ports (443/53/123/500/3478/4500).
@@ -118,11 +267,9 @@ pub async fn punch_hole(
         let (race_tx, mut race_rx) = mpsc::channel::<PunchSuccess>(4);
         let mut race_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
-        // Track A: LAN direct + UPnP/NAT-PMP/PCP direct on local_v4 (combined to avoid recv contention)
+        // Track A: LAN direct + UPnP/NAT-PMP/PCP direct on local_v4 (always include remote local_addrs!)
         let mut fast_v4_targets: Vec<SocketAddr> = Vec::new();
-        if !remote_profile.local_addrs.is_empty()
-            && local_profile.public_ipv4 == remote_profile.public_ipv4
-        {
+        if !remote_profile.local_addrs.is_empty() {
             fast_v4_targets.extend(remote_profile.local_addrs.iter().copied());
         }
         if !cfg.disable_upnp {
@@ -147,7 +294,7 @@ pub async fn punch_hole(
             let tx = race_tx.clone();
             let sock = local_v4.clone();
             race_handles.push(tokio::spawn(async move {
-                if let Ok(ok) = single_socket_punch(
+                if let Ok(mut ok) = single_socket_punch(
                     session_id,
                     is_initiator,
                     sock,
@@ -158,6 +305,9 @@ pub async fn punch_hole(
                 )
                 .await
                 {
+                    if is_private_lan_addr(ok.peer_addr) {
+                        ok.strategy = "LAN-Direct".to_string();
+                    }
                     let _ = tx.send(ok).await;
                 }
             }));
