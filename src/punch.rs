@@ -224,6 +224,37 @@ pub async fn punch_hole(
             }
         }
 
+        // Track D: Instant Direct Cone Shortcut (when remote is Cone, hit its known public port in 1 RTT!)
+        if let (Some(rip), Some(rp)) = (remote_ip_opt, remote_profile.last_public_port) {
+            if remote_profile.nat_type == NatType::Cone {
+                let mut cone_targets = vec![SocketAddr::new(IpAddr::V4(rip), rp)];
+                for s in &remote_profile.samples {
+                    if let IpAddr::V4(_) = s.ip() {
+                        if !cone_targets.contains(s) && cone_targets.len() < 4 {
+                            cone_targets.push(*s);
+                        }
+                    }
+                }
+                let s4 = local_v4.clone();
+                let tx = race_tx.clone();
+                race_handles.push(tokio::spawn(async move {
+                    if let Ok(ok) = single_socket_punch(
+                        session_id,
+                        is_initiator,
+                        s4,
+                        &cone_targets,
+                        0,
+                        Duration::from_millis(2000),
+                        "Cone/Predict-Direct",
+                    )
+                    .await
+                    {
+                        let _ = tx.send(ok).await;
+                    }
+                }));
+            }
+        }
+
         drop(race_tx);
         if !race_handles.is_empty() {
             let winner = race_rx.recv().await;
@@ -397,11 +428,15 @@ pub async fn punch_hole(
         // run Phase 1 with 384 steady sockets for 10s first so CGNAT gateways with a 512 per-user
         // mapping cap don't LRU-evict our own early holes; if not hit, ramp up to full 1024!
         let targets = build_predicted_targets(remote_ip, remote_profile, cfg.predict_window.min(8));
-        let is_local_pba = matches!(local_profile.nat_type, NatType::SymmetricPortBlock { .. });
-        let sock_count = if is_local_pba {
-            (cfg.birthday_sockets / 2).max(128)
-        } else {
-            cfg.birthday_sockets.max(128)
+        // Smart CGNAT PBA socket cap: never open more sockets than half the ISP PBA block,
+        // otherwise the CGNAT drops STUN/WebSocket flows!
+        let (is_local_pba, sock_count) = match local_profile.nat_type {
+            NatType::SymmetricPortBlock { min_port, max_port } => {
+                let pba_span = max_port.saturating_sub(min_port) as usize;
+                let safe_cap = (pba_span / 2).clamp(64, 256);
+                (true, (cfg.birthday_sockets / 2).clamp(64, safe_cap))
+            }
+            _ => (false, cfg.birthday_sockets.max(128)),
         };
         let strategy = if is_local_pba {
             "NAT4-PBA-vs-Cone-Punch"
@@ -537,27 +572,35 @@ pub async fn punch_hole(
     }
 
     // Stage 6C: Dual Pure-Random NAT4 — Steady Multi-Wave Birthday Fanout Matrix
-    // Honors preset waves (mild=2, aggressive=4, extreme=6), sockets (256/512/1024), and fanout (8/16/32).
+    // Honors preset waves/sockets/fanout, while protecting CGNAT PBA subscribers from port-block exhaustion.
     let strategy = "Dual-Random-NAT4-AggressiveMatrix";
     let waves = cfg.birthday_waves.max(2);
     let fanout = cfg.fanout_per_socket.max(8);
+    let stage6c_sockets = match local_profile.nat_type {
+        NatType::SymmetricPortBlock { min_port, max_port } => {
+            let pba_span = max_port.saturating_sub(min_port) as usize;
+            let safe_cap = (pba_span / 2).clamp(64, 256);
+            cfg.birthday_sockets.min(safe_cap)
+        }
+        _ => cfg.birthday_sockets,
+    };
     warn!(
         "Stage 6C ({}): both peers are full-range random NAT4; launching {} steady fanout waves ({} sockets x {} fanout/socket, low-TTL={})",
-        strategy, waves, cfg.birthday_sockets, fanout, pre_punch_ttl
+        strategy, waves, stage6c_sockets, fanout, pre_punch_ttl
     );
     for wave in 1..=waves {
-        let total_targets = (cfg.birthday_sockets * fanout).min(64512);
+        let total_targets = (stage6c_sockets * fanout).min(64512);
         let targets = generate_birthday_ports(remote_ip, total_targets);
         info!(
             "Stage 6C wave {}/{}: {} sockets fanning out across {} random ports",
-            wave, waves, cfg.birthday_sockets, targets.len()
+            wave, waves, stage6c_sockets, targets.len()
         );
         if let Ok(ok) = multi_socket_matrix_punch(
             session_id,
             is_initiator,
             None,
             &targets,
-            cfg.birthday_sockets,
+            stage6c_sockets,
             fanout,
             pre_punch_ttl,
             Duration::from_secs(5),

@@ -203,40 +203,70 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
 
             let (stop_tx, stop_rx) = watch::channel(false);
             let st_clone = state.clone();
-            let opts = MeshOptions {
-                signal: req.signal.trim().to_string(),
-                room: req.room.trim().to_string(),
-                password: req.password,
-                requested_ip: if req.ip.trim().is_empty() {
-                    None
-                } else {
-                    Some(req.ip.trim().to_string())
-                },
-                adapter_name: "nat4punch".to_string(),
-                stun_servers: DEFAULT_STUN_SERVERS.iter().map(|s| s.to_string()).collect(),
-                punch_cfg: PunchConfig {
-                    disable_ipv6: req.disable_ipv6,
-                    disable_upnp: req.disable_upnp,
-                    disable_sym_punch: false,
-                    birthday_sockets,
-                    birthday_waves,
-                    fanout_per_socket: fanout,
-                    predict_window,
-                    predict_sockets,
-                    low_ttl: 0,
-                    stage_timeout: Duration::from_secs(4),
-                },
-                enable_relay: req.enable_relay,
-                no_p2p_forward: req.no_p2p_forward,
-                app_state: st_clone.clone(),
-                stop_rx: Some(stop_rx),
+            let base_signal = req.signal.trim().to_string();
+            let base_room = req.room.trim().to_string();
+            let base_password = req.password;
+            let base_requested_ip = if req.ip.trim().is_empty() {
+                None
+            } else {
+                Some(req.ip.trim().to_string())
             };
+            let base_stun: Vec<String> = DEFAULT_STUN_SERVERS.iter().map(|s| s.to_string()).collect();
+            let base_enable_relay = req.enable_relay;
 
             let handle = tokio::spawn(async move {
-                if let Err(e) = run_mesh_vpn(opts).await {
-                    warn!("Mesh VPN stopped: {}", e);
-                    let mut st = st_clone.status.write().await;
-                    st.running = false;
+                let mut stop_watch = stop_rx;
+                loop {
+                    let saved_now = st_clone.get_saved_config().await;
+                    let (bs, bw, fo, pw, ps) = match saved_now.preset.as_str() {
+                        "extreme" => (1024, 6, 32, 128, 24),
+                        "mild" => (256, 2, 8, 32, 6),
+                        _ => (512, 4, 16, 64, 12),
+                    };
+                    let opts = MeshOptions {
+                        signal: base_signal.clone(),
+                        room: base_room.clone(),
+                        password: base_password.clone(),
+                        requested_ip: base_requested_ip.clone(),
+                        adapter_name: "nat4punch".to_string(),
+                        stun_servers: base_stun.clone(),
+                        punch_cfg: PunchConfig {
+                            disable_ipv6: saved_now.disable_ipv6,
+                            disable_upnp: saved_now.disable_upnp,
+                            disable_sym_punch: false,
+                            birthday_sockets: bs,
+                            birthday_waves: bw,
+                            fanout_per_socket: fo,
+                            predict_window: pw,
+                            predict_sockets: ps,
+                            low_ttl: 0,
+                            stage_timeout: Duration::from_secs(4),
+                        },
+                        enable_relay: base_enable_relay,
+                        no_p2p_forward: saved_now.no_p2p_forward,
+                        app_state: st_clone.clone(),
+                        stop_rx: Some(stop_watch.clone()),
+                    };
+                    match run_mesh_vpn(opts).await {
+                        Ok(()) => break,
+                        Err(e) => {
+                            if *stop_watch.borrow() {
+                                break;
+                            }
+                            warn!("Mesh VPN 信令连接断开 ({})，3 秒后自动重连...", e);
+                            let mut st = st_clone.status.write().await;
+                            st.running = false;
+                            drop(st);
+                            tokio::select! {
+                                _ = stop_watch.changed() => {
+                                    if *stop_watch.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                            }
+                        }
+                    }
                 }
             });
             *state.vpn_task.lock().await = Some((stop_tx, handle));

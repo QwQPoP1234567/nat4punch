@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering as AtomicOrder
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{lookup_host, UdpSocket};
-use tokio::sync::{mpsc, watch, Mutex, RwLock};
+use tokio::sync::{mpsc, watch, Mutex, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{interval, timeout, Instant};
 use tokio_tungstenite::tungstenite::Message;
@@ -374,6 +374,8 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
     let neighbor_map: NeighborMap = Arc::new(RwLock::new(HashMap::new()));
     let peer_tasks: Arc<Mutex<HashMap<String, JoinHandle<()>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    // Serialize heavy NAT4 punch/STUN bursts (1 peer at a time) so multi-peer rooms never exhaust CGNAT conntrack
+    let punch_sem = Arc::new(Semaphore::new(1));
 
     // Live hot-reloadable runtime config atomics (updated immediately by Web UI or Worker room_config)
     let local_no_fwd = Arc::new(AtomicBool::new(opts.no_p2p_forward));
@@ -417,6 +419,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                     local_no_fwd.clone(),
                     room_no_fwd_all.clone(),
                     max_hops_atomic.clone(),
+                    punch_sem.clone(),
                     opts.app_state.clone(),
                 )
                 .await;
@@ -782,6 +785,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                             local_no_fwd.clone(),
                             room_no_fwd_all.clone(),
                             max_hops_atomic.clone(),
+                            punch_sem.clone(),
                             opts.app_state.clone(),
                         )
                         .await;
@@ -881,6 +885,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                                 local_no_fwd.clone(),
                                 room_no_fwd_all.clone(),
                                 max_hops_atomic.clone(),
+                                punch_sem.clone(),
                                 opts.app_state.clone(),
                             )
                             .await;
@@ -1388,6 +1393,7 @@ async fn register_and_punch_peer(
     local_no_fwd: Arc<AtomicBool>,
     room_no_fwd_all: Arc<AtomicBool>,
     max_hops_atomic: Arc<AtomicU8>,
+    punch_sem: Arc<Semaphore>,
     app_state: Arc<AppState>,
 ) {
     if id_to_ip.read().await.contains_key(&remote_peer_id) {
@@ -1431,22 +1437,22 @@ async fn register_and_punch_peer(
     );
 
     let remote_peer_id_key = remote_peer_id.clone();
-    let peer_tasks_for_cleanup = peer_tasks.clone();
     let task_handle = tokio::spawn(async move {
         let is_initiator = my_peer_id < remote_peer_id;
         let mut attempt = 0u32;
         let mut history_samples: Vec<SocketAddr> = Vec::new();
+        let mut last_good_profile: Option<NatProfile> = None;
 
         loop {
             attempt += 1;
             let punch_cfg = live_punch_cfg.read().await.clone();
-            // Exit cleanly if peer left the room
+            // Exit cleanly ONLY when server (PeerLeft / 5s PeersSync) removes this peer
             if !peers.read().await.contains_key(&remote_vip) {
                 return;
             }
             if attempt > 1 {
                 info!(
-                    "[Mesh {}] 第 {} 轮自动重新打洞启动 (当前档位: {}，刷新 NAT 端口并与对端同步)...",
+                    "[Mesh {}] 第 {} 轮自动重新打洞启动 (当前档位: {}，等待排队列并刷新 NAT 端口)...",
                     remote_vip,
                     attempt,
                     preset_cn_label(&punch_cfg)
@@ -1466,6 +1472,16 @@ async fn register_and_punch_peer(
                 .await;
             }
 
+            // Acquire global punch semaphore so only 1 peer blasts NAT sockets at a time
+            // (prevents CGNAT/router conntrack exhaustion, STUN Unknown failures & WS drops)
+            let _punch_permit = match punch_sem.acquire().await {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            if !peers.read().await.contains_key(&remote_vip) {
+                return;
+            }
+
             // Drain any stale signaling messages from a previous attempt
             while sig_rx.try_recv().is_ok() {}
 
@@ -1473,6 +1489,7 @@ async fn register_and_punch_peer(
                 Ok(s) => Arc::new(s),
                 Err(e) => {
                     warn!("[Mesh {}] bind v4 failed: {}", remote_vip, e);
+                    drop(_punch_permit);
                     tokio::time::sleep(Duration::from_secs(10)).await;
                     continue;
                 }
@@ -1493,6 +1510,19 @@ async fn register_and_punch_peer(
             )
             .await;
             merge_nat_samples(&mut local_profile, &mut history_samples, 32);
+            // If STUN transiently failed due to NAT pressure, fall back to our last known good IPv4 profile
+            if local_profile.public_ipv4.is_none() {
+                if let Some(ref prev) = last_good_profile {
+                    local_profile.public_ipv4 = prev.public_ipv4.clone();
+                    local_profile.last_public_port = prev.last_public_port;
+                    local_profile.nat_type = prev.nat_type.clone();
+                    if local_profile.samples.is_empty() {
+                        local_profile.samples = prev.samples.clone();
+                    }
+                }
+            } else {
+                last_good_profile = Some(local_profile.clone());
+            }
             info!(
                 "[Mesh {}] 本机 NAT 探测完成 (第{}轮, 累积样本={}): type={:?}, ipv4={:?}:{:?}, ipv6={:?}",
                 remote_vip,
@@ -1527,15 +1557,16 @@ async fn register_and_punch_peer(
             {
                 Ok(Some(p)) => p,
                 _ => {
+                    // NEVER evict online peers locally — Cloudflare Worker (PeerLeft / 5s PeersSync) is the single source of truth!
                     warn!(
-                        "[Mesh {}] 等待对端 {} 的 Profile 超时 (20s)，判定对端已下线并移出在线列表",
+                        "[Mesh {}] 等待对端 {} 的 Profile 超时 (20s，对端可能正忙于打洞)，6s 后重试",
                         remote_vip, remote_peer_id
                     );
-                    app_state.remove_remote_forwards(&remote_peer_id).await;
-                    id_to_ip.write().await.remove(&remote_peer_id);
-                    peers.write().await.remove(&remote_vip);
-                    neighbor_map.write().await.remove(&remote_vip);
-                    peer_tasks_for_cleanup.lock().await.remove(&remote_peer_id);
+                    if let Some(st) = peers.write().await.get_mut(&remote_vip) {
+                        if !enable_relay {
+                            st.route = PeerRoute::Failed("等待对端同步(6s后重试)".to_string());
+                        }
+                    }
                     sync_peers_to_app_state(
                         my_virtual_ip,
                         &peers,
@@ -1544,7 +1575,9 @@ async fn register_and_punch_peer(
                         &app_state,
                     )
                     .await;
-                    return;
+                    drop(_punch_permit);
+                    let _ = timeout(Duration::from_secs(6), sig_rx.recv()).await;
+                    continue;
                 }
             };
 
@@ -1585,7 +1618,7 @@ async fn register_and_punch_peer(
                 let _ = ws_tx.send(Message::Text(json));
             }
 
-            let mut peer_rtt_ms: Option<u32> = None;
+            let peer_rtt_ms: Option<u32>;
             let local_sync_rtt_ms: u32;
             match timeout(Duration::from_secs(12), sig_rx.recv()).await {
                 Ok(Some(SignalMsg::PunchReady {
@@ -1600,15 +1633,16 @@ async fn register_and_punch_peer(
                     peer_rtt_ms = prtt;
                 }
                 _ => {
+                    // NEVER evict online peers locally — Cloudflare Worker (PeerLeft / 5s PeersSync) is the single source of truth!
                     warn!(
-                        "[Mesh {}] 等待对端 {} 的 PunchReady 超时 (12s)，判定对端已下线并移出在线列表",
+                        "[Mesh {}] 等待对端 {} 的 PunchReady 超时 (12s)，6s 后重试",
                         remote_vip, remote_peer_id
                     );
-                    app_state.remove_remote_forwards(&remote_peer_id).await;
-                    id_to_ip.write().await.remove(&remote_peer_id);
-                    peers.write().await.remove(&remote_vip);
-                    neighbor_map.write().await.remove(&remote_vip);
-                    peer_tasks_for_cleanup.lock().await.remove(&remote_peer_id);
+                    if let Some(st) = peers.write().await.get_mut(&remote_vip) {
+                        if !enable_relay {
+                            st.route = PeerRoute::Failed("等待起跑同步(6s后重试)".to_string());
+                        }
+                    }
                     sync_peers_to_app_state(
                         my_virtual_ip,
                         &peers,
@@ -1617,7 +1651,9 @@ async fn register_and_punch_peer(
                         &app_state,
                     )
                     .await;
-                    return;
+                    drop(_punch_permit);
+                    let _ = timeout(Duration::from_secs(6), sig_rx.recv()).await;
+                    continue;
                 }
             }
 
@@ -1643,7 +1679,7 @@ async fn register_and_punch_peer(
                 tokio::time::sleep(Duration::from_millis(sync_delay_ms as u64)).await;
             }
 
-            match punch_hole(
+            let punch_res = punch_hole(
                 session_id,
                 is_initiator,
                 sock_v4,
@@ -1652,8 +1688,11 @@ async fn register_and_punch_peer(
                 &remote_profile,
                 &punch_cfg,
             )
-            .await
-            {
+            .await;
+            // Release global punch semaphore immediately after punch completes so other peers can punch!
+            drop(_punch_permit);
+
+            match punch_res {
                 Ok(success) => {
                     info!(
                         "[Mesh {}] 打洞成功! P2P 直连已建立: {} ({})",
