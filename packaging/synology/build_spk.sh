@@ -141,7 +141,7 @@ PKG_DIR="/var/packages/${PACKAGE}/target"
 VAR_DIR="/var/packages/${PACKAGE}/var"
 BIN="${PKG_DIR}/bin/nat4punch"
 PID_FILE="${VAR_DIR}/nat4punch.pid"
-LOG_FILE="${VAR_DIR}/service.log"
+LOG_FILE="${VAR_DIR}/nat4punch.log"
 
 mkdir -p "${VAR_DIR}"
 
@@ -162,8 +162,9 @@ case "$1" in
             exit 0
         fi
         # Use /var/packages/nat4punch/var (writable by package user in DSM 7)
+        # nat4punch itself writes circular 5 MiB logs to ${VAR_DIR}/nat4punch.log
         export NAT4PUNCH_DATA_DIR="${VAR_DIR}"
-        nohup "${BIN}" web --web-bind 0.0.0.0:17080 >> "${LOG_FILE}" 2>&1 &
+        nohup "${BIN}" web --web-bind 0.0.0.0:17080 >/dev/null 2>&1 &
         echo $! > "${PID_FILE}"
         sleep 1
         exit 0

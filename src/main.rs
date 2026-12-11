@@ -168,15 +168,81 @@ struct PeerOptions {
     low_ttl: u32,
 }
 
-/// Tee writer: mirrors all logs simultaneously to stdout, timestamped `.txt` file, and Web UI buffer.
+const LOG_FILE_NAME: &str = "nat4punch.log";
+const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MiB cap
+const LOG_KEEP_BYTES: usize = 2 * 1024 * 1024; // Keep latest 2 MiB on wrap
+
+/// Single-file size-capped circular log writer (auto-trims oldest lines when exceeding 5 MiB).
+struct RotatingLogFile {
+    file: File,
+    written: u64,
+}
+
+impl RotatingLogFile {
+    fn open(path: &std::path::Path) -> io::Result<Self> {
+        use std::io::Seek;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        let len = file.seek(io::SeekFrom::End(0))?;
+        let mut this = Self { file, written: len };
+        if this.written >= LOG_MAX_BYTES {
+            let _ = this.trim_keep_tail();
+        }
+        let banner = format!(
+            "\n=== nat4punch started at {} ===\n",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        );
+        this.write_bytes(banner.as_bytes());
+        Ok(this)
+    }
+
+    fn write_bytes(&mut self, buf: &[u8]) {
+        let _ = self.file.write_all(buf);
+        let _ = self.file.flush();
+        self.written = self.written.saturating_add(buf.len() as u64);
+        if self.written >= LOG_MAX_BYTES {
+            let _ = self.trim_keep_tail();
+        }
+    }
+
+    fn flush(&mut self) {
+        let _ = self.file.flush();
+    }
+
+    fn trim_keep_tail(&mut self) -> io::Result<()> {
+        use std::io::{Read, Seek};
+        let total = self.file.seek(io::SeekFrom::End(0))?;
+        let keep = (LOG_KEEP_BYTES as u64).min(total);
+        let start = total.saturating_sub(keep);
+        self.file.seek(io::SeekFrom::Start(start))?;
+        let mut tail = Vec::with_capacity(keep as usize);
+        self.file.read_to_end(&mut tail)?;
+        // Align to next newline boundary so we never leave a broken half-line at the top
+        let slice = match tail.iter().position(|&b| b == b'\n') {
+            Some(pos) if pos + 1 < tail.len() => &tail[pos + 1..],
+            _ => &tail[..],
+        };
+        self.file.seek(io::SeekFrom::Start(0))?;
+        self.file.set_len(0)?;
+        self.file.write_all(slice)?;
+        self.file.flush()?;
+        self.written = slice.len() as u64;
+        Ok(())
+    }
+}
+
+/// Tee writer: mirrors all logs simultaneously to stdout, single circular `nat4punch.log`, and Web UI buffer.
 #[derive(Clone)]
 struct TeeMakeWriter {
-    file: Option<Arc<Mutex<File>>>,
+    file: Option<Arc<Mutex<RotatingLogFile>>>,
     app_state: Arc<AppState>,
 }
 
 struct TeeWriter {
-    file: Option<Arc<Mutex<File>>>,
+    file: Option<Arc<Mutex<RotatingLogFile>>>,
     app_state: Arc<AppState>,
 }
 
@@ -196,8 +262,7 @@ impl Write for TeeWriter {
         let _ = io::stdout().flush();
         if let Some(ref shared) = self.file {
             if let Ok(mut f) = shared.lock() {
-                let _ = f.write_all(buf);
-                let _ = f.flush();
+                f.write_bytes(buf);
             }
         }
         let text = String::from_utf8_lossy(buf);
@@ -211,7 +276,7 @@ impl Write for TeeWriter {
         let _ = io::stdout().flush();
         if let Some(ref shared) = self.file {
             if let Ok(mut f) = shared.lock() {
-                let _ = f.flush();
+                f.flush();
             }
         }
         Ok(())
@@ -219,8 +284,7 @@ impl Write for TeeWriter {
 }
 
 fn init_logging(app_state: Arc<AppState>) -> Option<String> {
-    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    let filename = format!("nat4punch_{}.txt", ts);
+    let filename = LOG_FILE_NAME.to_string();
     let log_path = if let Ok(dir) = std::env::var("NAT4PUNCH_DATA_DIR") {
         let p = std::path::PathBuf::from(dir);
         let _ = std::fs::create_dir_all(&p);
@@ -231,10 +295,7 @@ fn init_logging(app_state: Arc<AppState>) -> Option<String> {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
 
-    let file_arc = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
+    let file_arc = RotatingLogFile::open(&log_path)
         .ok()
         .map(|f| Arc::new(Mutex::new(f)));
 
@@ -246,8 +307,8 @@ fn init_logging(app_state: Arc<AppState>) -> Option<String> {
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             if let Ok(mut f) = panic_file.lock() {
-                let _ = writeln!(f, "\n[PANIC] {}", info);
-                let _ = f.flush();
+                let msg = format!("\n[PANIC] {}\n", info);
+                f.write_bytes(msg.as_bytes());
             }
             prev_hook(info);
         }));
