@@ -9,7 +9,7 @@ use crate::protocol::{
     NeighborLink, PeerSummary, SignalMsg,
 };
 use crate::punch::{bind_reusable_udp, punch_hole, PunchConfig};
-use crate::state::{AppState, ControlCmd, PeerSnapshot, RoomConfigSnapshot};
+use crate::state::{AppState, ControlCmd, PeerSnapshot, RoomConfigSnapshot, TopologyEdge};
 use crate::stun::{build_nat_profile, merge_nat_samples, stun_query};
 use crate::tun_dev::open_tun_device;
 use crate::tunnel::connect_signal_ws;
@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering as AtomicOrder
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{lookup_host, UdpSocket};
-use tokio::sync::{mpsc, watch, Mutex, RwLock, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{interval, timeout, Instant};
 use tokio_tungstenite::tungstenite::Message;
@@ -49,6 +49,7 @@ pub struct MeshOptions {
 enum PeerRoute {
     Queued,
     Punching,
+    LanForwardPaused,
     Relay,
     DirectUdp {
         socket: Arc<UdpSocket>,
@@ -64,6 +65,7 @@ const MAX_MESH_HOPS: u8 = 5;
 
 struct PeerState {
     peer_id: String,
+    device_name: String,
     virtual_ip: Ipv4Addr,
     session_id: u64,
     route: PeerRoute,
@@ -76,8 +78,53 @@ struct PeerState {
     load_kbps: u32,
     /// Whether this peer has disallowed P2P transit forwarding through itself.
     no_p2p_forward: bool,
+    /// On-demand manual speed test status & latest results (Mbps).
+    speed_testing: bool,
+    speed_up_mbps: Option<f64>,
+    speed_down_mbps: Option<f64>,
+    speed_note: String,
+    /// Set true by `ControlCmd::ManualPunch` to bypass same-LAN forwarding pause for a manual punch round.
+    force_punch: Arc<AtomicBool>,
+    /// Immediately wakes up the peer's punch loop (cancels pause/backoff) when manual punch is clicked.
+    manual_wake: Arc<Notify>,
     sig_tx: mpsc::UnboundedSender<SignalMsg>,
 }
+
+const SPEED_CMD_START_UPLOAD: u8 = 1;
+const SPEED_CMD_END_UPLOAD: u8 = 2;
+const SPEED_CMD_UPLOAD_REPORT: u8 = 3;
+const SPEED_CMD_END_DOWNLOAD: u8 = 4;
+const SPEED_PKT_DATA_LEN: usize = 1200;
+const SPEED_PHASE_DURATION_MS: u64 = 2500;
+
+struct SpeedRxCounter {
+    test_id: u32,
+    bytes: u64,
+    first_at: Option<Instant>,
+    last_at: Option<Instant>,
+}
+
+struct SpeedTestHub {
+    active_initiator_test: Option<u32>,
+    remote_upload_rx: HashMap<(Ipv4Addr, u32), SpeedRxCounter>,
+    local_download_rx: Option<SpeedRxCounter>,
+    report_tx: Option<mpsc::UnboundedSender<(u32, u8, u64, u32)>>,
+    responder_busy: Arc<AtomicBool>,
+}
+
+impl SpeedTestHub {
+    fn new() -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            active_initiator_test: None,
+            remote_upload_rx: HashMap::new(),
+            local_download_rx: None,
+            report_tx: None,
+            responder_busy: Arc::new(AtomicBool::new(false)),
+        }))
+    }
+}
+
+type SharedSpeedHub = Arc<Mutex<SpeedTestHub>>;
 
 fn apply_preset_to_punch_cfg(cfg: &mut PunchConfig, preset: &str) {
     match preset {
@@ -123,24 +170,43 @@ fn nat_profile_tier(p: &NatProfile) -> (u8, bool) {
     (tier, has_v6)
 }
 
+fn is_lan_socket_addr(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 ULA
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct EdgeMetric {
     rtt_ms: f64,
     loss_pct: f64,
     load_kbps: u32,
+    is_lan: bool,
 }
 
 impl EdgeMetric {
     /// Combined latency + bandwidth + packet-loss cost function:
-    /// cost = rtt_ms + 15.0 (per-hop bias) + loss_pct * 8.0 + min(load_kbps / 250.0, 80.0)
-    /// Balances low latency with avoiding congested/lossy relay nodes.
+    /// LAN hops have much lower hop_bias (2.0 vs 15.0) so same-LAN forwarding is strongly preferred.
     fn cost(&self) -> f64 {
         let base_rtt = self.rtt_ms.clamp(1.0, 1500.0);
-        let hop_bias = 15.0;
+        let hop_bias = if self.is_lan { 2.0 } else { 15.0 };
         let loss_penalty = self.loss_pct.clamp(0.0, 100.0) * 8.0;
         let bw_penalty = (self.load_kbps as f64 / 250.0).min(80.0);
         base_rtt + hop_bias + loss_penalty + bw_penalty
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MeshRouteInfo {
+    first_hop: Ipv4Addr,
+    total_hops: u8,
+    wan_hops: u8,
 }
 
 type PeerTable = Arc<RwLock<HashMap<Ipv4Addr, PeerState>>>;
@@ -153,6 +219,7 @@ struct DijkstraEntry {
     cost_x100: u64,
     node: Ipv4Addr,
     hops: u8,
+    wan_hops: u8,
     first_hop: Ipv4Addr,
 }
 
@@ -198,14 +265,14 @@ fn peer_loss_pct(st: &PeerState) -> f64 {
 
 /// Compute optimal latency+bandwidth-balanced next-hop route (up to `MAX_MESH_HOPS` = 5 hops)
 /// from `my_vip` to `dst_ip` using Dijkstra over local DIRECT links + room Link-State map.
-/// Returns `Some((next_hop_direct_ip, total_hops))`.
+/// Also tracks `wan_hops` so callers can detect same-LAN forwarded shortcuts (`wan_hops <= 1`).
 fn compute_mesh_route(
     my_vip: Ipv4Addr,
     peers: &HashMap<Ipv4Addr, PeerState>,
     neighbors: &HashMap<Ipv4Addr, HashMap<Ipv4Addr, EdgeMetric>>,
     dst_ip: Ipv4Addr,
     max_hops: u8,
-) -> Option<(Ipv4Addr, u8)> {
+) -> Option<MeshRouteInfo> {
     if dst_ip == my_vip || max_hops == 0 {
         return None;
     }
@@ -216,30 +283,43 @@ fn compute_mesh_route(
     best.insert(my_vip, 0);
 
     for (&cand_ip, st) in peers {
-        if !matches!(st.route, PeerRoute::DirectUdp { .. }) {
-            continue;
-        }
+        let peer_addr = match st.route {
+            PeerRoute::DirectUdp { peer_addr, .. } => peer_addr,
+            _ => continue,
+        };
+        let is_lan = is_lan_socket_addr(peer_addr);
+        let wan_hops = if is_lan { 0 } else { 1 };
         let metric = EdgeMetric {
-            rtt_ms: st.rtt_ms.unwrap_or(45.0),
+            rtt_ms: st.rtt_ms.unwrap_or(if is_lan { 1.0 } else { 45.0 }),
             loss_pct: peer_loss_pct(st),
             load_kbps: st.load_kbps,
+            is_lan,
         };
         let c = (metric.cost() * 100.0) as u64;
         if cand_ip == dst_ip {
-            return Some((cand_ip, 1));
+            return Some(MeshRouteInfo {
+                first_hop: cand_ip,
+                total_hops: 1,
+                wan_hops,
+            });
         }
         best.insert(cand_ip, c);
         heap.push(DijkstraEntry {
             cost_x100: c,
             node: cand_ip,
             hops: 1,
+            wan_hops,
             first_hop: cand_ip,
         });
     }
 
     while let Some(cur) = heap.pop() {
         if cur.node == dst_ip {
-            return Some((cur.first_hop, cur.hops));
+            return Some(MeshRouteInfo {
+                first_hop: cur.first_hop,
+                total_hops: cur.hops,
+                wan_hops: cur.wan_hops,
+            });
         }
         if cur.hops >= max_hops {
             continue;
@@ -256,12 +336,14 @@ fn compute_mesh_route(
                 }
                 let next_cost = cur.cost_x100.saturating_add((edge.cost() * 100.0) as u64);
                 let next_hops = cur.hops + 1;
+                let next_wan_hops = cur.wan_hops.saturating_add(if edge.is_lan { 0 } else { 1 });
                 if best.get(&next_node).map(|&b| next_cost < b).unwrap_or(true) {
                     best.insert(next_node, next_cost);
                     heap.push(DijkstraEntry {
                         cost_x100: next_cost,
                         node: next_node,
                         hops: next_hops,
+                        wan_hops: next_wan_hops,
                         first_hop: cur.first_hop,
                     });
                 }
@@ -270,6 +352,36 @@ fn compute_mesh_route(
     }
 
     None
+}
+
+/// Returns `Some(route_info)` if `dst_ip` is already reachable via P2P Mesh forwarding within
+/// `max_hops` (`total_hops >= 2`). When covered by P2P forwarding (either same-LAN or within hop limit),
+/// we pause redundant automatic hole-punching so only uncovered peers get punched (and router NAT tables
+/// stay clean). Users can still trigger a manual punch via the Web UI button anytime.
+async fn mesh_covered_route(
+    my_vip: Ipv4Addr,
+    peers: &PeerTable,
+    neighbors: &NeighborMap,
+    dst_ip: Ipv4Addr,
+    max_hops: u8,
+) -> Option<MeshRouteInfo> {
+    let guard = peers.read().await;
+    if guard
+        .get(&dst_ip)
+        .map(|st| matches!(st.route, PeerRoute::DirectUdp { .. }))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let nb_guard = neighbors.read().await;
+    compute_mesh_route(
+        my_vip,
+        &guard,
+        &nb_guard,
+        dst_ip,
+        max_hops.clamp(1, MAX_MESH_HOPS),
+    )
+    .filter(|info| info.total_hops >= 2)
 }
 
 fn now_us() -> u64 {
@@ -398,6 +510,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
     let room_no_fwd_all = Arc::new(AtomicBool::new(false));
     let max_hops_atomic = Arc::new(AtomicU8::new(MAX_MESH_HOPS));
     let live_punch_cfg = Arc::new(RwLock::new(opts.punch_cfg.clone()));
+    let speed_hub = SpeedTestHub::new();
 
     // Announce our initial per-peer no_p2p_forward state to Worker & room
     if let Ok(json) = serde_json::to_string(&SignalMsg::PeerConfig {
@@ -406,6 +519,18 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
         from: Some(my_peer_id.clone()),
     }) {
         let _ = ws_tx.send(Message::Text(json));
+    }
+    // Sync local custom device name to Worker if configured
+    let init_device_name = opts.app_state.get_saved_config().await.device_name;
+    if !init_device_name.trim().is_empty() {
+        opts.app_state.status.write().await.my_device_name = init_device_name.clone();
+        if let Ok(json) = serde_json::to_string(&SignalMsg::RenamePeer {
+            target_peer_id: my_peer_id.clone(),
+            name: init_device_name,
+            from: Some(my_peer_id.clone()),
+        }) {
+            let _ = ws_tx.send(Message::Text(json));
+        }
     }
 
     // Perform 1 fast initial NAT probe & report our NAT tier to Worker so its priority scheduler
@@ -451,6 +576,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                     my_peer_id.clone(),
                     my_virtual_ip,
                     p.peer_id,
+                    p.device_name,
                     vip,
                     p.no_p2p_forward,
                     peers.clone(),
@@ -468,6 +594,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                     max_hops_atomic.clone(),
                     punch_sem.clone(),
                     active_punching.clone(),
+                    speed_hub.clone(),
                     opts.app_state.clone(),
                 )
                 .await;
@@ -509,10 +636,10 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                     // Up to max_hops latency+bandwidth balanced P2P Mesh forwarding (with 1-byte Hop-TTL)
                     let cur_max_hops = max_hops_out.load(AtomicOrdering::Relaxed).clamp(1, MAX_MESH_HOPS);
                     let nb_guard = neighbors_out.read().await;
-                    if let Some((via_ip, _hops)) =
+                    if let Some(route_info) =
                         compute_mesh_route(my_virtual_ip, &guard, &nb_guard, dst_ip, cur_max_hops)
                     {
-                        if let Some(via_state) = guard.get(&via_ip) {
+                        if let Some(via_state) = guard.get(&route_info.first_hop) {
                             send_mesh_ip_packet(via_state, cur_max_hops, &ip_pkt, &cipher_out)
                                 .await;
                             continue;
@@ -635,14 +762,14 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                         }
                     }
                     if !is_direct {
-                        if let Some((via_ip, _hops)) = compute_mesh_route(
+                        if let Some(route_info) = compute_mesh_route(
                             my_virtual_ip,
                             &guard,
                             &nb_guard,
                             vip,
                             cur_max_hops,
                         ) {
-                            hop_pings.push((vip, via_ip));
+                            hop_pings.push((vip, route_info.first_hop));
                         }
                     }
                 }
@@ -694,14 +821,30 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                     for p in list {
                         let (mode_str, detail) =
                             if !matches!(p.route, PeerRoute::DirectUdp { .. }) {
-                                if let Some((via, hops)) = compute_mesh_route(
+                                if let Some(info) = compute_mesh_route(
                                     my_virtual_ip,
                                     &guard,
                                     &nb_guard,
                                     p.virtual_ip,
                                     MAX_MESH_HOPS,
                                 ) {
-                                    ("HOP", format!("P2P {}跳接力 (经由 {})", hops, via))
+                                    if info.wan_hops <= 1 {
+                                        (
+                                            "HOP",
+                                            format!(
+                                                "同局域网转发 {}跳 (经由 {}·免打洞)",
+                                                info.total_hops, info.first_hop
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            "HOP",
+                                            format!(
+                                                "P2P {}跳接力 (经由 {})",
+                                                info.total_hops, info.first_hop
+                                            ),
+                                        )
+                                    }
                                 } else {
                                     route_display(&p.route)
                                 }
@@ -786,10 +929,14 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                         &my_peer_id,
                         my_virtual_ip,
                         &peers,
+                        &neighbor_map,
                         &ws_tx,
+                        &cipher,
                         &local_no_fwd,
                         &room_no_fwd_all,
+                        &max_hops_atomic,
                         &live_punch_cfg,
+                        &speed_hub,
                         &opts.app_state,
                     )
                     .await;
@@ -809,10 +956,14 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                         &my_peer_id,
                         my_virtual_ip,
                         &peers,
+                        &neighbor_map,
                         &ws_tx,
+                        &cipher,
                         &local_no_fwd,
                         &room_no_fwd_all,
+                        &max_hops_atomic,
                         &live_punch_cfg,
+                        &speed_hub,
                         &opts.app_state,
                     )
                     .await;
@@ -855,6 +1006,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                             my_peer_id.clone(),
                             my_virtual_ip,
                             peer_id,
+                            String::new(),
                             vip,
                             false,
                             peers.clone(),
@@ -872,6 +1024,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                             max_hops_atomic.clone(),
                             punch_sem.clone(),
                             active_punching.clone(),
+                            speed_hub.clone(),
                             opts.app_state.clone(),
                         )
                         .await;
@@ -902,8 +1055,23 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                 opts.app_state.remove_remote_forwards(&peer_id).await;
                 if let Some(vip) = id_to_ip.write().await.remove(&peer_id) {
                     peers.write().await.remove(&vip);
-                    neighbor_map.write().await.remove(&vip);
+                    {
+                        let mut nb = neighbor_map.write().await;
+                        nb.remove(&vip);
+                        for edges in nb.values_mut() {
+                            edges.remove(&vip);
+                        }
+                    }
                     info!("Peer '{}' ({}) left the Mesh room (punch task aborted)", peer_id, vip);
+                    broadcast_direct_neighbors(
+                        &peers,
+                        &ws_tx,
+                        &my_peer_id,
+                        my_virtual_ip,
+                        is_no_p2p_forward(&local_no_fwd, &room_no_fwd_all),
+                        None,
+                    )
+                    .await;
                     sync_peers_to_app_state(
                         my_virtual_ip,
                         &peers,
@@ -937,7 +1105,13 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                     opts.app_state.remove_remote_forwards(&pid).await;
                     if let Some(vip) = id_to_ip.write().await.remove(&pid) {
                         peers.write().await.remove(&vip);
-                        neighbor_map.write().await.remove(&vip);
+                        {
+                            let mut nb = neighbor_map.write().await;
+                            nb.remove(&vip);
+                            for edges in nb.values_mut() {
+                                edges.remove(&vip);
+                            }
+                        }
                         info!(
                             "[Mesh 5s全量同步] 节点 '{}' ({}) 已不在服务端在线列表，已同步踢出",
                             pid, vip
@@ -947,6 +1121,12 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                 }
                 for p in auth_peers {
                     if p.peer_id == my_peer_id {
+                        if !p.device_name.is_empty() {
+                            let cur_name = opts.app_state.status.read().await.my_device_name.clone();
+                            if cur_name != p.device_name {
+                                opts.app_state.set_local_device_name(&p.device_name).await;
+                            }
+                        }
                         continue;
                     }
                     if let Ok(vip) = p.virtual_ip.parse::<Ipv4Addr>() {
@@ -956,6 +1136,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                                 my_peer_id.clone(),
                                 my_virtual_ip,
                                 p.peer_id,
+                                p.device_name,
                                 vip,
                                 p.no_p2p_forward,
                                 peers.clone(),
@@ -973,6 +1154,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                                 max_hops_atomic.clone(),
                                 punch_sem.clone(),
                                 active_punching.clone(),
+                                speed_hub.clone(),
                                 opts.app_state.clone(),
                             )
                             .await;
@@ -983,6 +1165,10 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                                 if p.no_p2p_forward {
                                     neighbor_map.write().await.remove(&vip);
                                 }
+                                changed = true;
+                            }
+                            if st.device_name != p.device_name {
+                                st.device_name = p.device_name;
                                 changed = true;
                             }
                         }
@@ -1098,9 +1284,10 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                                     edges.insert(
                                         nb_ip,
                                         EdgeMetric {
-                                            rtt_ms: l.rtt_ms.unwrap_or(50.0),
+                                            rtt_ms: l.rtt_ms.unwrap_or(if l.is_lan { 1.0 } else { 50.0 }),
                                             loss_pct: l.loss_pct,
                                             load_kbps: l.load_kbps,
+                                            is_lan: l.is_lan,
                                         },
                                     );
                                 }
@@ -1114,6 +1301,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                                             rtt_ms: 50.0,
                                             loss_pct: 0.0,
                                             load_kbps: 0,
+                                            is_lan: false,
                                         },
                                     );
                                 }
@@ -1144,6 +1332,39 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                 let mut st = opts.app_state.status.write().await;
                 st.active_punch_pairs = active_pairs;
                 st.waiting_punch_count = waiting_count;
+            }
+            SignalMsg::RenamePeer {
+                target_peer_id,
+                name,
+                from,
+            } => {
+                let clean: String = name.trim().chars().take(32).collect();
+                if target_peer_id == my_peer_id {
+                    opts.app_state.set_local_device_name(&clean).await;
+                    if from.as_deref() != Some(my_peer_id.as_str()) {
+                        info!(
+                            "[Mesh 改名] 同房间成员 {} 将本机名称修改为: '{}'",
+                            from.as_deref().unwrap_or("peer"),
+                            clean
+                        );
+                    }
+                } else if let Some(&vip) = id_to_ip.read().await.get(&target_peer_id) {
+                    if let Some(st) = peers.write().await.get_mut(&vip) {
+                        st.device_name = clean.clone();
+                    }
+                    info!(
+                        "[Mesh 改名] 节点 {} ({}) 名称已更新为: '{}'",
+                        vip, target_peer_id, clean
+                    );
+                    sync_peers_to_app_state(
+                        my_virtual_ip,
+                        &peers,
+                        &neighbor_map,
+                        max_hops_atomic.load(AtomicOrdering::Relaxed),
+                        &opts.app_state,
+                    )
+                    .await;
+                }
             }
             SignalMsg::PunchGrant { ref peer_id, .. } => {
                 if let Some(&vip) = id_to_ip.read().await.get(peer_id) {
@@ -1178,6 +1399,9 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
             h.abort();
         }
     }
+    // Send clean WebSocket Close frame before dropping ws_tx so Cloudflare Worker fires webSocketClose immediately
+    let _ = ws_tx.send(Message::Close(None));
+    tokio::time::sleep(Duration::from_millis(80)).await;
     drop(ws_tx);
     tun.close();
     {
@@ -1231,7 +1455,7 @@ async fn broadcast_direct_neighbors(
         let mut ips = Vec::new();
         let mut ls = Vec::new();
         for st in guard.values() {
-            if matches!(st.route, PeerRoute::DirectUdp { .. }) {
+            if let PeerRoute::DirectUdp { peer_addr, .. } = st.route {
                 let ip_s = st.virtual_ip.to_string();
                 ips.push(ip_s.clone());
                 ls.push(NeighborLink {
@@ -1239,6 +1463,7 @@ async fn broadcast_direct_neighbors(
                     rtt_ms: st.rtt_ms,
                     loss_pct: peer_loss_pct(st),
                     load_kbps: st.load_kbps,
+                    is_lan: is_lan_socket_addr(peer_addr),
                 });
             }
         }
@@ -1266,6 +1491,7 @@ fn route_display(route: &PeerRoute) -> (&'static str, String) {
         PeerRoute::Relay => ("RELAY", "Cloudflare Worker WSS".to_string()),
         PeerRoute::Queued => ("QUEUED", "等待信令优先级排队...".to_string()),
         PeerRoute::Punching => ("PUNCHING", "正在执行 NAT4 打洞...".to_string()),
+        PeerRoute::LanForwardPaused => ("HOP", "同局域网转发 (免打洞·保护路由表)".to_string()),
         PeerRoute::Failed(reason) => ("FAILED", reason.clone()),
     }
 }
@@ -1289,18 +1515,29 @@ async fn sync_peers_to_app_state(
                     ..
                 } => ("DIRECT".to_string(), strategy.clone(), peer_addr.to_string()),
                 other => {
-                    if let Some((via_ip, hops)) = compute_mesh_route(
+                    if let Some(route_info) = compute_mesh_route(
                         my_virtual_ip,
                         &guard,
                         &nb_guard,
                         p.virtual_ip,
                         max_hops.clamp(1, MAX_MESH_HOPS),
                     ) {
-                        (
-                            "HOP".to_string(),
-                            "P2P-MultiHop".to_string(),
-                            format!("经由 {} ({}跳)", via_ip, hops),
-                        )
+                        if route_info.wan_hops <= 1 {
+                            (
+                                "HOP".to_string(),
+                                "P2P-LanHop".to_string(),
+                                format!(
+                                    "经由 {} ({}跳·同局域网免打洞)",
+                                    route_info.first_hop, route_info.total_hops
+                                ),
+                            )
+                        } else {
+                            (
+                                "HOP".to_string(),
+                                "P2P-MultiHop".to_string(),
+                                format!("经由 {} ({}跳)", route_info.first_hop, route_info.total_hops),
+                            )
+                        }
                     } else {
                         match other {
                             PeerRoute::Relay => (
@@ -1308,7 +1545,7 @@ async fn sync_peers_to_app_state(
                                 "WSS-Relay".to_string(),
                                 "Worker".to_string(),
                             ),
-                            PeerRoute::Queued => (
+                            PeerRoute::Queued | PeerRoute::LanForwardPaused => (
                                 "QUEUED".to_string(),
                                 "等待信令优先级排队".to_string(),
                                 "-".to_string(),
@@ -1334,6 +1571,7 @@ async fn sync_peers_to_app_state(
             };
             PeerSnapshot {
                 peer_id: p.peer_id.clone(),
+                device_name: p.device_name.clone(),
                 virtual_ip: p.virtual_ip.to_string(),
                 link_mode,
                 strategy,
@@ -1343,11 +1581,62 @@ async fn sync_peers_to_app_state(
                 ping_recv: p.ping_recv,
                 loss_pct,
                 no_p2p_forward: p.no_p2p_forward,
+                speed_testing: p.speed_testing,
+                speed_up_mbps: p.speed_up_mbps,
+                speed_down_mbps: p.speed_down_mbps,
+                speed_note: p.speed_note.clone(),
             }
         })
         .collect();
     snaps.sort_by(|a, b| a.virtual_ip.cmp(&b.virtual_ip));
-    app_state.status.write().await.peers = snaps;
+
+    // Build deduplicated undirected topology edge list (local direct links + remote neighbor links)
+    let mut edge_map: HashMap<(Ipv4Addr, Ipv4Addr), TopologyEdge> = HashMap::new();
+    for (&vip, st) in guard.iter() {
+        if let PeerRoute::DirectUdp { peer_addr, .. } = st.route {
+            let key = if my_virtual_ip < vip {
+                (my_virtual_ip, vip)
+            } else {
+                (vip, my_virtual_ip)
+            };
+            edge_map.insert(
+                key,
+                TopologyEdge {
+                    from_ip: key.0.to_string(),
+                    to_ip: key.1.to_string(),
+                    rtt_ms: st.rtt_ms,
+                    is_lan: is_lan_socket_addr(peer_addr),
+                },
+            );
+        }
+    }
+    for (&src_vip, edges) in nb_guard.iter() {
+        if src_vip != my_virtual_ip && !guard.contains_key(&src_vip) {
+            continue;
+        }
+        for (&dst_vip, metric) in edges.iter() {
+            if dst_vip != my_virtual_ip && !guard.contains_key(&dst_vip) {
+                continue;
+            }
+            let key = if src_vip < dst_vip {
+                (src_vip, dst_vip)
+            } else {
+                (dst_vip, src_vip)
+            };
+            edge_map.entry(key).or_insert(TopologyEdge {
+                from_ip: key.0.to_string(),
+                to_ip: key.1.to_string(),
+                rtt_ms: Some(metric.rtt_ms),
+                is_lan: metric.is_lan,
+            });
+        }
+    }
+    let mut topo_edges: Vec<TopologyEdge> = edge_map.into_values().collect();
+    topo_edges.sort_by(|a, b| a.from_ip.cmp(&b.from_ip).then_with(|| a.to_ip.cmp(&b.to_ip)));
+
+    let mut st_w = app_state.status.write().await;
+    st_w.peers = snaps;
+    st_w.topology_edges = topo_edges;
 }
 
 async fn send_ip_packet(
@@ -1372,7 +1661,7 @@ async fn send_ip_packet(
                 let _ = ws_tx.send(Message::Binary(frame));
             }
         }
-        PeerRoute::Queued | PeerRoute::Punching | PeerRoute::Failed(_) => {}
+        PeerRoute::Queued | PeerRoute::Punching | PeerRoute::LanForwardPaused | PeerRoute::Failed(_) => {}
     }
 }
 
@@ -1400,16 +1689,268 @@ async fn send_mesh_ip_packet(
     }
 }
 
+async fn resolve_next_hop_udp(
+    my_vip: Ipv4Addr,
+    peers: &PeerTable,
+    neighbor_map: &NeighborMap,
+    dst_vip: Ipv4Addr,
+    max_hops: u8,
+) -> Option<(Arc<UdpSocket>, SocketAddr, u64)> {
+    let guard = peers.read().await;
+    if let Some(st) = guard.get(&dst_vip) {
+        if let PeerRoute::DirectUdp {
+            socket, peer_addr, ..
+        } = &st.route
+        {
+            return Some((socket.clone(), *peer_addr, st.session_id));
+        }
+    }
+    let nb_guard = neighbor_map.read().await;
+    if let Some(info) = compute_mesh_route(
+        my_vip,
+        &guard,
+        &nb_guard,
+        dst_vip,
+        max_hops.clamp(1, MAX_MESH_HOPS),
+    ) {
+        if let Some(via_st) = guard.get(&info.first_hop) {
+            if let PeerRoute::DirectUdp {
+                socket, peer_addr, ..
+            } = &via_st.route
+            {
+                return Some((socket.clone(), *peer_addr, via_st.session_id));
+            }
+        }
+    }
+    None
+}
+
+fn build_speed_ctrl_payload(
+    ttl: u8,
+    src_vip: Ipv4Addr,
+    dst_vip: Ipv4Addr,
+    test_id: u32,
+    cmd: u8,
+    val_u64: u64,
+    dur_ms: u32,
+) -> [u8; 26] {
+    let mut pl = [0u8; 26];
+    pl[0] = ttl;
+    pl[1..5].copy_from_slice(&src_vip.octets());
+    pl[5..9].copy_from_slice(&dst_vip.octets());
+    pl[9..13].copy_from_slice(&test_id.to_be_bytes());
+    pl[13] = cmd;
+    pl[14..22].copy_from_slice(&val_u64.to_be_bytes());
+    pl[22..26].copy_from_slice(&dur_ms.to_be_bytes());
+    pl
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_speed_test_task(
+    my_vip: Ipv4Addr,
+    target_vip: Ipv4Addr,
+    peers: PeerTable,
+    neighbor_map: NeighborMap,
+    cipher: E2eeCipher,
+    max_hops_atomic: Arc<AtomicU8>,
+    speed_hub: SharedSpeedHub,
+    app_state: Arc<AppState>,
+) {
+    tokio::spawn(async move {
+        let cur_max_hops = max_hops_atomic.load(AtomicOrdering::Relaxed).clamp(1, MAX_MESH_HOPS);
+        if resolve_next_hop_udp(my_vip, &peers, &neighbor_map, target_vip, cur_max_hops)
+            .await
+            .is_none()
+        {
+            if let Some(st) = peers.write().await.get_mut(&target_vip) {
+                st.speed_testing = false;
+                st.speed_note = "节点未连通".to_string();
+            }
+            sync_peers_to_app_state(my_vip, &peers, &neighbor_map, cur_max_hops, &app_state).await;
+            return;
+        }
+
+        let test_id: u32 = rand::random();
+        let (rep_tx, mut rep_rx) = mpsc::unbounded_channel::<(u32, u8, u64, u32)>();
+        {
+            let mut hub = speed_hub.lock().await;
+            if hub.active_initiator_test.is_some() {
+                warn!("[Mesh 测速] 已有正在进行的带宽测速，请等待当前测速完成");
+                return;
+            }
+            hub.active_initiator_test = Some(test_id);
+            hub.report_tx = Some(rep_tx);
+            hub.local_download_rx = Some(SpeedRxCounter {
+                test_id,
+                bytes: 0,
+                first_at: None,
+                last_at: None,
+            });
+        }
+
+        if let Some(st) = peers.write().await.get_mut(&target_vip) {
+            st.speed_testing = true;
+            st.speed_note = "测速中 (上行)...".to_string();
+        }
+        sync_peers_to_app_state(my_vip, &peers, &neighbor_map, cur_max_hops, &app_state).await;
+        info!(
+            "[Mesh 测速] 开始测试 本机({}) ↔ {} 上下行带宽 (test_id={:08x})...",
+            my_vip, target_vip, test_id
+        );
+
+        let start_pl = build_speed_ctrl_payload(
+            cur_max_hops,
+            my_vip,
+            target_vip,
+            test_id,
+            SPEED_CMD_START_UPLOAD,
+            SPEED_PHASE_DURATION_MS,
+            0,
+        );
+        for _ in 0..3 {
+            if let Some((sock, addr, sid)) =
+                resolve_next_hop_udp(my_vip, &peers, &neighbor_map, target_vip, cur_max_hops).await
+            {
+                let pkt = encode_encrypted_frame(&cipher, FrameType::SpeedCtrl, sid, &start_pl);
+                let _ = sock.send_to(&pkt, addr).await;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        if let Some((sock, addr, sid)) =
+            resolve_next_hop_udp(my_vip, &peers, &neighbor_map, target_vip, cur_max_hops).await
+        {
+            let mut data_pl = vec![0x5Au8; 18 + SPEED_PKT_DATA_LEN];
+            data_pl[0] = cur_max_hops;
+            data_pl[1..5].copy_from_slice(&my_vip.octets());
+            data_pl[5..9].copy_from_slice(&target_vip.octets());
+            data_pl[9..13].copy_from_slice(&test_id.to_be_bytes());
+            data_pl[13] = 1;
+            let deadline = Instant::now() + Duration::from_millis(SPEED_PHASE_DURATION_MS);
+            let mut seq: u32 = 0;
+            while Instant::now() < deadline {
+                for _ in 0..16 {
+                    data_pl[14..18].copy_from_slice(&seq.to_be_bytes());
+                    seq = seq.wrapping_add(1);
+                    let pkt = encode_encrypted_frame(&cipher, FrameType::SpeedData, sid, &data_pl);
+                    let _ = sock.send_to(&pkt, addr).await;
+                }
+                tokio::task::yield_now().await;
+                if seq % 64 == 0 {
+                    tokio::time::sleep(Duration::from_micros(200)).await;
+                }
+            }
+        }
+
+        let end_pl = build_speed_ctrl_payload(
+            cur_max_hops,
+            my_vip,
+            target_vip,
+            test_id,
+            SPEED_CMD_END_UPLOAD,
+            0,
+            0,
+        );
+        for _ in 0..3 {
+            if let Some((sock, addr, sid)) =
+                resolve_next_hop_udp(my_vip, &peers, &neighbor_map, target_vip, cur_max_hops).await
+            {
+                let pkt = encode_encrypted_frame(&cipher, FrameType::SpeedCtrl, sid, &end_pl);
+                let _ = sock.send_to(&pkt, addr).await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let mut up_mbps: Option<f64> = None;
+        let up_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < up_deadline {
+            let rem = up_deadline.saturating_duration_since(Instant::now());
+            match timeout(rem, rep_rx.recv()).await {
+                Ok(Some((tid, cmd, val, dur_ms))) if tid == test_id && cmd == SPEED_CMD_UPLOAD_REPORT => {
+                    let secs = (dur_ms.max(100) as f64) / 1000.0;
+                    up_mbps = Some((val as f64 * 8.0) / secs / 1_000_000.0);
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+
+        if let Some(st) = peers.write().await.get_mut(&target_vip) {
+            if up_mbps.is_some() {
+                st.speed_up_mbps = up_mbps;
+            }
+            st.speed_note = "测速中 (下行)...".to_string();
+        }
+        sync_peers_to_app_state(my_vip, &peers, &neighbor_map, cur_max_hops, &app_state).await;
+
+        let dn_deadline = Instant::now() + Duration::from_millis(3800);
+        while Instant::now() < dn_deadline {
+            let rem = dn_deadline.saturating_duration_since(Instant::now());
+            match timeout(rem, rep_rx.recv()).await {
+                Ok(Some((tid, cmd, _, _))) if tid == test_id && cmd == SPEED_CMD_END_DOWNLOAD => {
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+
+        let down_mbps: Option<f64> = {
+            let mut hub = speed_hub.lock().await;
+            hub.active_initiator_test = None;
+            hub.report_tx = None;
+            hub.local_download_rx.take().and_then(|c| {
+                if c.bytes == 0 {
+                    return None;
+                }
+                let dur_ms = match (c.first_at, c.last_at) {
+                    (Some(a), Some(b)) => b.saturating_duration_since(a).as_millis().max(100) as u64,
+                    _ => SPEED_PHASE_DURATION_MS,
+                };
+                Some((c.bytes as f64 * 8.0) / (dur_ms as f64 / 1000.0) / 1_000_000.0)
+            })
+        };
+
+        if let Some(st) = peers.write().await.get_mut(&target_vip) {
+            st.speed_testing = false;
+            if up_mbps.is_some() || down_mbps.is_some() {
+                st.speed_up_mbps = up_mbps;
+                st.speed_down_mbps = down_mbps;
+                st.speed_note.clear();
+            } else {
+                st.speed_note = "测速超时(请确认对端已升级新版)".to_string();
+            }
+        }
+        sync_peers_to_app_state(my_vip, &peers, &neighbor_map, cur_max_hops, &app_state).await;
+        info!(
+            "[Mesh 测速] 完成 本机({}) ↔ {} | 上行: {} | 下行: {}",
+            my_vip,
+            target_vip,
+            up_mbps
+                .map(|v| format!("{:.2} Mbps", v))
+                .unwrap_or_else(|| "超时".to_string()),
+            down_mbps
+                .map(|v| format!("{:.2} Mbps", v))
+                .unwrap_or_else(|| "超时".to_string()),
+        );
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_control_cmd(
     cmd: ControlCmd,
     my_peer_id: &str,
     my_virtual_ip: Ipv4Addr,
     peers: &PeerTable,
+    neighbor_map: &NeighborMap,
     ws_tx: &mpsc::UnboundedSender<Message>,
+    cipher: &E2eeCipher,
     local_no_fwd: &Arc<AtomicBool>,
     room_no_fwd_all: &Arc<AtomicBool>,
+    max_hops_atomic: &Arc<AtomicU8>,
     live_punch_cfg: &Arc<RwLock<PunchConfig>>,
+    speed_hub: &SharedSpeedHub,
     app_state: &Arc<AppState>,
 ) {
     match cmd {
@@ -1479,6 +2020,54 @@ async fn handle_control_cmd(
                 );
             }
         }
+        ControlCmd::RunSpeedTest { target_ip } => {
+            if let Ok(target_vip) = target_ip.parse::<Ipv4Addr>() {
+                if target_vip != my_virtual_ip {
+                    spawn_speed_test_task(
+                        my_virtual_ip,
+                        target_vip,
+                        peers.clone(),
+                        neighbor_map.clone(),
+                        cipher.clone(),
+                        max_hops_atomic.clone(),
+                        speed_hub.clone(),
+                        app_state.clone(),
+                    );
+                }
+            }
+        }
+        ControlCmd::ManualPunch { target_ip } => {
+            if let Ok(target_vip) = target_ip.parse::<Ipv4Addr>() {
+                let guard = peers.read().await;
+                if let Some(st) = guard.get(&target_vip) {
+                    if !matches!(st.route, PeerRoute::DirectUdp { .. }) {
+                        st.force_punch.store(true, AtomicOrdering::SeqCst);
+                        st.manual_wake.notify_one();
+                        info!(
+                            "[Mesh {}] 收到手动打洞指令，立即发起直连打洞尝试...",
+                            target_vip
+                        );
+                    }
+                }
+            }
+        }
+        ControlCmd::RenamePeer {
+            target_peer_id,
+            name,
+        } => {
+            let clean: String = name.trim().chars().take(32).collect();
+            if let Ok(json) = serde_json::to_string(&SignalMsg::RenamePeer {
+                target_peer_id: target_peer_id.clone(),
+                name: clean.clone(),
+                from: Some(my_peer_id.to_string()),
+            }) {
+                let _ = ws_tx.send(Message::Text(json));
+                info!(
+                    "[Mesh 改名] 已向房间同步设备名称: peer={} -> '{}'",
+                    target_peer_id, clean
+                );
+            }
+        }
     }
 }
 
@@ -1501,6 +2090,7 @@ async fn register_and_punch_peer(
     my_peer_id: String,
     my_virtual_ip: Ipv4Addr,
     remote_peer_id: String,
+    remote_device_name: String,
     remote_vip: Ipv4Addr,
     remote_no_p2p_forward: bool,
     peers: PeerTable,
@@ -1518,6 +2108,7 @@ async fn register_and_punch_peer(
     max_hops_atomic: Arc<AtomicU8>,
     punch_sem: Arc<Semaphore>,
     active_punching: Arc<AtomicBool>,
+    speed_hub: SharedSpeedHub,
     app_state: Arc<AppState>,
 ) {
     if id_to_ip.read().await.contains_key(&remote_peer_id) {
@@ -1526,6 +2117,8 @@ async fn register_and_punch_peer(
 
     let session_id = pair_session_id(&my_peer_id, &remote_peer_id);
     let (sig_tx, mut sig_rx) = mpsc::unbounded_channel::<SignalMsg>();
+    let force_punch = Arc::new(AtomicBool::new(false));
+    let manual_wake = Arc::new(Notify::new());
 
     {
         id_to_ip
@@ -1536,6 +2129,7 @@ async fn register_and_punch_peer(
             remote_vip,
             PeerState {
                 peer_id: remote_peer_id.clone(),
+                device_name: remote_device_name,
                 virtual_ip: remote_vip,
                 session_id,
                 route: if enable_relay {
@@ -1549,6 +2143,12 @@ async fn register_and_punch_peer(
                 bytes_window: Arc::new(AtomicU64::new(0)),
                 load_kbps: 0,
                 no_p2p_forward: remote_no_p2p_forward,
+                speed_testing: false,
+                speed_up_mbps: None,
+                speed_down_mbps: None,
+                speed_note: String::new(),
+                force_punch: force_punch.clone(),
+                manual_wake: manual_wake.clone(),
                 sig_tx,
             },
         );
@@ -1566,14 +2166,89 @@ async fn register_and_punch_peer(
         let mut attempt = 0u32;
         let mut history_samples: Vec<SocketAddr> = Vec::new();
         let mut last_good_profile: Option<NatProfile> = None;
+        let mut was_lan_paused = false;
 
         loop {
-            attempt += 1;
-            let punch_cfg = live_punch_cfg.read().await.clone();
             // Exit cleanly ONLY when server (PeerLeft / 5s PeersSync) removes this peer
             if !peers.read().await.contains_key(&remote_vip) {
                 return;
             }
+            let cur_max_hops = max_hops_atomic.load(AtomicOrdering::Relaxed);
+            let manual_forced = force_punch.swap(false, AtomicOrdering::SeqCst);
+            let mut granted_during_pause = false;
+            // Mesh hop-coverage protection: if ANY P2P forwarding path within `max_hops` already reaches
+            // this peer, skip redundant automatic NAT4 punching (only punch uncovered peers, or when manually clicked!)
+            if !manual_forced {
+                if let Some(covered_route) = mesh_covered_route(
+                    my_virtual_ip,
+                    &peers,
+                    &neighbor_map,
+                    remote_vip,
+                    cur_max_hops,
+                )
+                .await
+                {
+                    if !was_lan_paused {
+                        was_lan_paused = true;
+                        let kind = if covered_route.wan_hops <= 1 {
+                            "同局域网转发"
+                        } else {
+                            "P2P 成员转发"
+                        };
+                        info!(
+                            "[Mesh {}] 检测到{}链路已在 {} 跳范围内覆盖 (经由 {}，{}跳)，暂停自动打洞以保护路由器 NAT 表 (可在面板点击「手动打洞」强制直连)",
+                            remote_vip, kind, cur_max_hops, covered_route.first_hop, covered_route.total_hops
+                        );
+                        if let Ok(json) = serde_json::to_string(&SignalMsg::PunchDone {
+                            peer_id: remote_peer_id.clone(),
+                            success: false,
+                            from: Some(my_peer_id.clone()),
+                        }) {
+                            let _ = ws_tx.send(Message::Text(json));
+                        }
+                    }
+                    if let Some(st) = peers.write().await.get_mut(&remote_vip) {
+                        if !enable_relay && !matches!(st.route, PeerRoute::DirectUdp { .. }) {
+                            st.route = PeerRoute::LanForwardPaused;
+                        }
+                    }
+                    sync_peers_to_app_state(
+                        my_virtual_ip,
+                        &peers,
+                        &neighbor_map,
+                        cur_max_hops,
+                        &app_state,
+                    )
+                    .await;
+                    tokio::select! {
+                        _ = manual_wake.notified() => {}
+                        msg = timeout(Duration::from_secs(3), sig_rx.recv()) => {
+                            if let Ok(Some(SignalMsg::PunchGrant { .. })) = msg {
+                                info!(
+                                    "[Mesh {}] 对端发起了手动/同步打洞请求，临时配合执行 1 轮打洞",
+                                    remote_vip
+                                );
+                                granted_during_pause = true;
+                            }
+                        }
+                    }
+                    if !granted_during_pause {
+                        continue;
+                    }
+                } else if was_lan_paused {
+                    was_lan_paused = false;
+                    attempt = 0;
+                    info!(
+                        "[Mesh {}] P2P 成员转发覆盖链路已失效，自动恢复 NAT4 打洞...",
+                        remote_vip
+                    );
+                }
+            } else {
+                was_lan_paused = false;
+            }
+
+            attempt += 1;
+            let punch_cfg = live_punch_cfg.read().await.clone();
             if attempt > 1 {
                 info!(
                     "[Mesh {}] 第 {} 轮自动重新打洞启动 (当前档位: {}，等待排队列并刷新 NAT 端口)...",
@@ -1590,71 +2265,110 @@ async fn register_and_punch_peer(
                     my_virtual_ip,
                     &peers,
                     &neighbor_map,
-                    max_hops_atomic.load(AtomicOrdering::Relaxed),
+                    cur_max_hops,
                     &app_state,
                 )
                 .await;
             }
 
-            // Request an exclusive priority-sorted punch slot from Cloudflare Worker so newly joined peers
-            // are NEVER bombarded by multiple peers simultaneously, and Cone/IPv6 hubs connect FIRST!
-            if let Some(st) = peers.write().await.get_mut(&remote_vip) {
-                if !enable_relay && !matches!(st.route, PeerRoute::DirectUdp { .. }) {
-                    st.route = PeerRoute::Queued;
-                }
-            }
-            sync_peers_to_app_state(
-                my_virtual_ip,
-                &peers,
-                &neighbor_map,
-                max_hops_atomic.load(AtomicOrdering::Relaxed),
-                &app_state,
-            )
-            .await;
-            if let Ok(json) = serde_json::to_string(&SignalMsg::PunchRequest {
-                target: remote_peer_id.clone(),
-                from: Some(my_peer_id.clone()),
-            }) {
-                let _ = ws_tx.send(Message::Text(json));
-            }
             let mut early_remote_profile: Option<NatProfile> = None;
-            let mut waited_rounds = 0u32;
-            loop {
-                if !peers.read().await.contains_key(&remote_vip) {
-                    return;
+            if !granted_during_pause {
+                if let Some(st) = peers.write().await.get_mut(&remote_vip) {
+                    if !enable_relay && !matches!(st.route, PeerRoute::DirectUdp { .. }) {
+                        st.route = PeerRoute::Queued;
+                    }
                 }
-                match timeout(Duration::from_secs(20), sig_rx.recv()).await {
-                    Ok(Some(SignalMsg::PunchGrant {
-                        priority,
-                        queue_remaining,
-                        ..
-                    })) => {
-                        info!(
-                            "[Mesh {}] 收到 Worker 信令调度许可 (优先级={}, 队列剩余={})，开始同步打洞",
-                            remote_vip, priority, queue_remaining
-                        );
+                sync_peers_to_app_state(
+                    my_virtual_ip,
+                    &peers,
+                    &neighbor_map,
+                    cur_max_hops,
+                    &app_state,
+                )
+                .await;
+                if let Ok(json) = serde_json::to_string(&SignalMsg::PunchRequest {
+                    target: remote_peer_id.clone(),
+                    from: Some(my_peer_id.clone()),
+                }) {
+                    let _ = ws_tx.send(Message::Text(json));
+                }
+                let mut waited_ticks = 0u32;
+                let mut skipped_for_lan = false;
+                loop {
+                    if !peers.read().await.contains_key(&remote_vip) {
+                        return;
+                    }
+                    if !manual_forced
+                        && mesh_covered_route(
+                            my_virtual_ip,
+                            &peers,
+                            &neighbor_map,
+                            remote_vip,
+                            max_hops_atomic.load(AtomicOrdering::Relaxed),
+                        )
+                        .await
+                        .is_some()
+                    {
+                        skipped_for_lan = true;
                         break;
                     }
-                    Ok(Some(SignalMsg::Profile { profile, .. })) => {
-                        // Backwards-compatible fast path if remote is an older client without punch_request
-                        early_remote_profile = Some(profile);
-                        break;
-                    }
-                    Ok(Some(_)) => continue,
-                    Ok(None) => return,
-                    Err(_) => {
-                        waited_rounds += 1;
-                        if waited_rounds >= 3 {
-                            // Safety fallback if connected to a legacy signaling server without scheduler
+                    match timeout(Duration::from_secs(3), sig_rx.recv()).await {
+                        Ok(Some(SignalMsg::PunchGrant {
+                            priority,
+                            queue_remaining,
+                            ..
+                        })) => {
+                            if !manual_forced
+                                && mesh_covered_route(
+                                    my_virtual_ip,
+                                    &peers,
+                                    &neighbor_map,
+                                    remote_vip,
+                                    max_hops_atomic.load(AtomicOrdering::Relaxed),
+                                )
+                                .await
+                                .is_some()
+                            {
+                                if let Ok(json) = serde_json::to_string(&SignalMsg::PunchDone {
+                                    peer_id: remote_peer_id.clone(),
+                                    success: false,
+                                    from: Some(my_peer_id.clone()),
+                                }) {
+                                    let _ = ws_tx.send(Message::Text(json));
+                                }
+                                skipped_for_lan = true;
+                                break;
+                            }
+                            info!(
+                                "[Mesh {}] 收到 Worker 信令调度许可 (优先级={}, 队列剩余={})，开始同步打洞",
+                                remote_vip, priority, queue_remaining
+                            );
                             break;
                         }
-                        if let Ok(json) = serde_json::to_string(&SignalMsg::PunchRequest {
-                            target: remote_peer_id.clone(),
-                            from: Some(my_peer_id.clone()),
-                        }) {
-                            let _ = ws_tx.send(Message::Text(json));
+                        Ok(Some(SignalMsg::Profile { profile, .. })) => {
+                            early_remote_profile = Some(profile);
+                            break;
+                        }
+                        Ok(Some(_)) => continue,
+                        Ok(None) => return,
+                        Err(_) => {
+                            waited_ticks += 1;
+                            if waited_ticks >= 20 {
+                                break;
+                            }
+                            if waited_ticks % 6 == 0 {
+                                if let Ok(json) = serde_json::to_string(&SignalMsg::PunchRequest {
+                                    target: remote_peer_id.clone(),
+                                    from: Some(my_peer_id.clone()),
+                                }) {
+                                    let _ = ws_tx.send(Message::Text(json));
+                                }
+                            }
                         }
                     }
+                }
+                if skipped_for_lan {
+                    continue;
                 }
             }
 
@@ -2119,16 +2833,16 @@ async fn register_and_punch_peer(
                                                     // Multi-hop forward (up to 5 hops) via Dijkstra best next hop
                                                     let guard = peers.read().await;
                                                     let nb_guard = neighbor_map.read().await;
-                                                    if let Some((next_ip, _)) = compute_mesh_route(
+                                                    if let Some(route_info) = compute_mesh_route(
                                                         my_virtual_ip,
                                                         &guard,
                                                         &nb_guard,
                                                         dst_ip,
                                                         ttl - 1,
                                                     ) {
-                                                        if next_ip != remote_vip {
+                                                        if route_info.first_hop != remote_vip {
                                                             if let Some(next_st) =
-                                                                guard.get(&next_ip)
+                                                                guard.get(&route_info.first_hop)
                                                             {
                                                                 send_mesh_ip_packet(
                                                                     next_st,
@@ -2183,16 +2897,16 @@ async fn register_and_punch_peer(
                                                     fwd_pl[0] = ttl - 1;
                                                     let guard = peers.read().await;
                                                     let nb_guard = neighbor_map.read().await;
-                                                    if let Some((next_ip, _)) = compute_mesh_route(
+                                                    if let Some(route_info) = compute_mesh_route(
                                                         my_virtual_ip,
                                                         &guard,
                                                         &nb_guard,
                                                         dst_vip,
                                                         ttl - 1,
                                                     ) {
-                                                        if next_ip != remote_vip {
+                                                        if route_info.first_hop != remote_vip {
                                                             if let Some(next_st) =
-                                                                guard.get(&next_ip)
+                                                                guard.get(&route_info.first_hop)
                                                             {
                                                                 if let PeerRoute::DirectUdp {
                                                                     socket,
@@ -2254,16 +2968,16 @@ async fn register_and_punch_peer(
                                                     fwd_pl[0] = ttl - 1;
                                                     let guard = peers.read().await;
                                                     let nb_guard = neighbor_map.read().await;
-                                                    if let Some((next_ip, _)) = compute_mesh_route(
+                                                    if let Some(route_info) = compute_mesh_route(
                                                         my_virtual_ip,
                                                         &guard,
                                                         &nb_guard,
                                                         src_vip,
                                                         ttl - 1,
                                                     ) {
-                                                        if next_ip != remote_vip {
+                                                        if route_info.first_hop != remote_vip {
                                                             if let Some(next_st) =
-                                                                guard.get(&next_ip)
+                                                                guard.get(&route_info.first_hop)
                                                             {
                                                                 if let PeerRoute::DirectUdp {
                                                                     socket,
@@ -2325,6 +3039,371 @@ async fn register_and_punch_peer(
                                                     } = &mut st.route
                                                     {
                                                         *last_seen = Instant::now();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        FrameType::SpeedData => {
+                                            if payload.len() >= 18 {
+                                                let ttl = payload[0];
+                                                let src_vip = Ipv4Addr::new(
+                                                    payload[1], payload[2], payload[3], payload[4],
+                                                );
+                                                let dst_vip = Ipv4Addr::new(
+                                                    payload[5], payload[6], payload[7], payload[8],
+                                                );
+                                                let test_id = u32::from_be_bytes(
+                                                    payload[9..13].try_into().unwrap(),
+                                                );
+                                                let phase = payload[13];
+                                                if dst_vip == my_virtual_ip {
+                                                    let now = Instant::now();
+                                                    let pkt_bytes = payload.len() as u64;
+                                                    let mut hub = speed_hub.lock().await;
+                                                    if phase == 1 {
+                                                        let entry = hub
+                                                            .remote_upload_rx
+                                                            .entry((src_vip, test_id))
+                                                            .or_insert(SpeedRxCounter {
+                                                                test_id,
+                                                                bytes: 0,
+                                                                first_at: None,
+                                                                last_at: None,
+                                                            });
+                                                        entry.bytes += pkt_bytes;
+                                                        if entry.first_at.is_none() {
+                                                            entry.first_at = Some(now);
+                                                        }
+                                                        entry.last_at = Some(now);
+                                                    } else if phase == 2 {
+                                                        if let Some(ref mut dl) =
+                                                            hub.local_download_rx
+                                                        {
+                                                            if dl.test_id == test_id {
+                                                                dl.bytes += pkt_bytes;
+                                                                if dl.first_at.is_none() {
+                                                                    dl.first_at = Some(now);
+                                                                }
+                                                                dl.last_at = Some(now);
+                                                            }
+                                                        }
+                                                    }
+                                                } else if !is_no_p2p_forward(
+                                                    &local_no_fwd,
+                                                    &room_no_fwd_all,
+                                                ) && ttl > 1
+                                                {
+                                                    let mut fwd_pl = payload;
+                                                    fwd_pl[0] = ttl - 1;
+                                                    let guard = peers.read().await;
+                                                    let nb_guard = neighbor_map.read().await;
+                                                    if let Some(route_info) = compute_mesh_route(
+                                                        my_virtual_ip,
+                                                        &guard,
+                                                        &nb_guard,
+                                                        dst_vip,
+                                                        ttl - 1,
+                                                    ) {
+                                                        if route_info.first_hop != remote_vip {
+                                                            if let Some(next_st) =
+                                                                guard.get(&route_info.first_hop)
+                                                            {
+                                                                if let PeerRoute::DirectUdp {
+                                                                    socket,
+                                                                    peer_addr,
+                                                                    ..
+                                                                } = &next_st.route
+                                                                {
+                                                                    let fwd_pkt =
+                                                                        encode_encrypted_frame(
+                                                                            &cipher,
+                                                                            FrameType::SpeedData,
+                                                                            next_st.session_id,
+                                                                            &fwd_pl,
+                                                                        );
+                                                                    let _ = socket
+                                                                        .send_to(
+                                                                            &fwd_pkt, *peer_addr,
+                                                                        )
+                                                                        .await;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        FrameType::SpeedCtrl => {
+                                            if payload.len() >= 26 {
+                                                let ttl = payload[0];
+                                                let src_vip = Ipv4Addr::new(
+                                                    payload[1], payload[2], payload[3], payload[4],
+                                                );
+                                                let dst_vip = Ipv4Addr::new(
+                                                    payload[5], payload[6], payload[7], payload[8],
+                                                );
+                                                let test_id = u32::from_be_bytes(
+                                                    payload[9..13].try_into().unwrap(),
+                                                );
+                                                let cmd = payload[13];
+                                                let val_u64 = u64::from_be_bytes(
+                                                    payload[14..22].try_into().unwrap(),
+                                                );
+                                                let dur_ms = u32::from_be_bytes(
+                                                    payload[22..26].try_into().unwrap(),
+                                                );
+                                                if dst_vip == my_virtual_ip {
+                                                    match cmd {
+                                                        SPEED_CMD_START_UPLOAD => {
+                                                            let mut hub = speed_hub.lock().await;
+                                                            if hub.remote_upload_rx.len() > 16 {
+                                                                hub.remote_upload_rx.clear();
+                                                            }
+                                                            hub.remote_upload_rx.insert(
+                                                                (src_vip, test_id),
+                                                                SpeedRxCounter {
+                                                                    test_id,
+                                                                    bytes: 0,
+                                                                    first_at: None,
+                                                                    last_at: None,
+                                                                },
+                                                            );
+                                                        }
+                                                        SPEED_CMD_END_UPLOAD => {
+                                                            let (rx_bytes, elapsed_ms, busy_flag) = {
+                                                                let mut hub =
+                                                                    speed_hub.lock().await;
+                                                                let rec = hub
+                                                                    .remote_upload_rx
+                                                                    .remove(&(src_vip, test_id));
+                                                                let (b, ms) = if let Some(c) = rec {
+                                                                    let dur = match (
+                                                                        c.first_at, c.last_at,
+                                                                    ) {
+                                                                        (Some(a), Some(b)) => b
+                                                                            .saturating_duration_since(
+                                                                                a,
+                                                                            )
+                                                                            .as_millis()
+                                                                            .max(100)
+                                                                            as u32,
+                                                                        _ => SPEED_PHASE_DURATION_MS
+                                                                            as u32,
+                                                                    };
+                                                                    (c.bytes, dur)
+                                                                } else {
+                                                                    (0, SPEED_PHASE_DURATION_MS as u32)
+                                                                };
+                                                                (b, ms, hub.responder_busy.clone())
+                                                            };
+                                                            let hops = max_hops_atomic
+                                                                .load(AtomicOrdering::Relaxed)
+                                                                .clamp(1, MAX_MESH_HOPS);
+                                                            let rep_pl = build_speed_ctrl_payload(
+                                                                hops,
+                                                                my_virtual_ip,
+                                                                src_vip,
+                                                                test_id,
+                                                                SPEED_CMD_UPLOAD_REPORT,
+                                                                rx_bytes,
+                                                                elapsed_ms,
+                                                            );
+                                                            if let Some((sock, addr, sid)) =
+                                                                resolve_next_hop_udp(
+                                                                    my_virtual_ip,
+                                                                    &peers,
+                                                                    &neighbor_map,
+                                                                    src_vip,
+                                                                    hops,
+                                                                )
+                                                                .await
+                                                            {
+                                                                let pkt = encode_encrypted_frame(
+                                                                    &cipher,
+                                                                    FrameType::SpeedCtrl,
+                                                                    sid,
+                                                                    &rep_pl,
+                                                                );
+                                                                let _ =
+                                                                    sock.send_to(&pkt, addr).await;
+                                                            }
+                                                            if !busy_flag
+                                                                .swap(true, AtomicOrdering::AcqRel)
+                                                            {
+                                                                let p_cl = peers.clone();
+                                                                let nb_cl = neighbor_map.clone();
+                                                                let c_cl = cipher.clone();
+                                                                tokio::spawn(async move {
+                                                                    if let Some((sock, addr, sid)) =
+                                                                        resolve_next_hop_udp(
+                                                                            my_virtual_ip,
+                                                                            &p_cl,
+                                                                            &nb_cl,
+                                                                            src_vip,
+                                                                            hops,
+                                                                        )
+                                                                        .await
+                                                                    {
+                                                                        for _ in 0..2 {
+                                                                            tokio::time::sleep(
+                                                                                Duration::from_millis(
+                                                                                    15,
+                                                                                ),
+                                                                            )
+                                                                            .await;
+                                                                            let pkt = encode_encrypted_frame(
+                                                                                &c_cl,
+                                                                                FrameType::SpeedCtrl,
+                                                                                sid,
+                                                                                &rep_pl,
+                                                                            );
+                                                                            let _ = sock
+                                                                                .send_to(&pkt, addr)
+                                                                                .await;
+                                                                        }
+                                                                        let mut data_pl = vec![
+                                                                            0xA5u8;
+                                                                            18 + SPEED_PKT_DATA_LEN
+                                                                        ];
+                                                                        data_pl[0] = hops;
+                                                                        data_pl[1..5]
+                                                                            .copy_from_slice(
+                                                                                &my_virtual_ip
+                                                                                    .octets(),
+                                                                            );
+                                                                        data_pl[5..9]
+                                                                            .copy_from_slice(
+                                                                                &src_vip.octets(),
+                                                                            );
+                                                                        data_pl[9..13]
+                                                                            .copy_from_slice(
+                                                                                &test_id
+                                                                                    .to_be_bytes(),
+                                                                            );
+                                                                        data_pl[13] = 2;
+                                                                        let dl_deadline =
+                                                                            Instant::now()
+                                                                                + Duration::from_millis(
+                                                                                    SPEED_PHASE_DURATION_MS,
+                                                                                );
+                                                                        let mut seq: u32 = 0;
+                                                                        while Instant::now()
+                                                                            < dl_deadline
+                                                                        {
+                                                                            for _ in 0..16 {
+                                                                                data_pl[14..18].copy_from_slice(&seq.to_be_bytes());
+                                                                                seq = seq
+                                                                                    .wrapping_add(
+                                                                                        1,
+                                                                                    );
+                                                                                let pkt = encode_encrypted_frame(
+                                                                                    &c_cl,
+                                                                                    FrameType::SpeedData,
+                                                                                    sid,
+                                                                                    &data_pl,
+                                                                                );
+                                                                                let _ = sock
+                                                                                    .send_to(
+                                                                                        &pkt, addr,
+                                                                                    )
+                                                                                    .await;
+                                                                            }
+                                                                            tokio::task::yield_now(
+                                                                            )
+                                                                            .await;
+                                                                            if seq % 64 == 0 {
+                                                                                tokio::time::sleep(
+                                                                                    Duration::from_micros(200),
+                                                                                )
+                                                                                .await;
+                                                                            }
+                                                                        }
+                                                                        let end_dl_pl = build_speed_ctrl_payload(
+                                                                            hops,
+                                                                            my_virtual_ip,
+                                                                            src_vip,
+                                                                            test_id,
+                                                                            SPEED_CMD_END_DOWNLOAD,
+                                                                            0,
+                                                                            0,
+                                                                        );
+                                                                        for _ in 0..3 {
+                                                                            let pkt = encode_encrypted_frame(
+                                                                                &c_cl,
+                                                                                FrameType::SpeedCtrl,
+                                                                                sid,
+                                                                                &end_dl_pl,
+                                                                            );
+                                                                            let _ = sock
+                                                                                .send_to(&pkt, addr)
+                                                                                .await;
+                                                                            tokio::time::sleep(
+                                                                                Duration::from_millis(
+                                                                                    15,
+                                                                                ),
+                                                                            )
+                                                                            .await;
+                                                                        }
+                                                                    }
+                                                                    busy_flag.store(
+                                                                        false,
+                                                                        AtomicOrdering::Release,
+                                                                    );
+                                                                });
+                                                            }
+                                                        }
+                                                        SPEED_CMD_UPLOAD_REPORT
+                                                        | SPEED_CMD_END_DOWNLOAD => {
+                                                            let hub = speed_hub.lock().await;
+                                                            if let Some(ref tx) = hub.report_tx {
+                                                                let _ = tx.send((
+                                                                    test_id, cmd, val_u64, dur_ms,
+                                                                ));
+                                                            }
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                } else if !is_no_p2p_forward(
+                                                    &local_no_fwd,
+                                                    &room_no_fwd_all,
+                                                ) && ttl > 1
+                                                {
+                                                    let mut fwd_pl = payload;
+                                                    fwd_pl[0] = ttl - 1;
+                                                    let guard = peers.read().await;
+                                                    let nb_guard = neighbor_map.read().await;
+                                                    if let Some(route_info) = compute_mesh_route(
+                                                        my_virtual_ip,
+                                                        &guard,
+                                                        &nb_guard,
+                                                        dst_vip,
+                                                        ttl - 1,
+                                                    ) {
+                                                        if route_info.first_hop != remote_vip {
+                                                            if let Some(next_st) =
+                                                                guard.get(&route_info.first_hop)
+                                                            {
+                                                                if let PeerRoute::DirectUdp {
+                                                                    socket,
+                                                                    peer_addr,
+                                                                    ..
+                                                                } = &next_st.route
+                                                                {
+                                                                    let fwd_pkt =
+                                                                        encode_encrypted_frame(
+                                                                            &cipher,
+                                                                            FrameType::SpeedCtrl,
+                                                                            next_st.session_id,
+                                                                            &fwd_pl,
+                                                                        );
+                                                                    let _ = socket
+                                                                        .send_to(
+                                                                            &fwd_pkt, *peer_addr,
+                                                                        )
+                                                                        .await;
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -2408,8 +3487,11 @@ async fn register_and_punch_peer(
                         )
                         .await;
                     }
-                    // Wait for backoff or wake immediately when peer initiates a new round
-                    let _ = timeout(Duration::from_secs(backoff), sig_rx.recv()).await;
+                    // Wait for backoff or wake immediately when peer initiates a new round or user clicks manual punch
+                    tokio::select! {
+                        _ = manual_wake.notified() => {}
+                        _ = timeout(Duration::from_secs(backoff), sig_rx.recv()) => {}
+                    }
                 }
             }
         }

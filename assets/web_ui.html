@@ -35,6 +35,7 @@
       --ok: var(--ok-light);
       --warn: var(--warn-light);
       --err: var(--err-light);
+      --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
       color-scheme: light dark;
       accent-color: var(--accent);
     }
@@ -77,14 +78,18 @@
     }
 
     header {
-      padding: 1rem 1.5rem;
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 10;
+      padding-block: 0.7rem;
+      padding-inline: 1.25rem;
       background: var(--card);
-      border-bottom: 1px solid var(--border);
+      border-block-end: 1px solid var(--border);
       display: flex;
       flex-wrap: wrap;
-      align-items: center;
+      align-items: safe center;
       justify-content: space-between;
-      gap: 0.75rem;
+      gap: 0.65rem;
     }
     header h1 {
       margin: 0;
@@ -127,40 +132,177 @@
     }
 
     main {
-      max-width: 1240px;
-      margin: 0 auto;
-      padding: 1.25rem;
+      max-inline-size: 1320px;
+      margin-inline: auto;
+      padding-block: 1rem 1.5rem;
+      padding-inline: clamp(0.75rem, 2vw, 1.25rem);
       display: grid;
       gap: 1rem;
     }
 
     .stats-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-      gap: 0.85rem;
+      grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 0.75rem;
     }
     .stat-card {
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 0.85rem 1rem;
+      padding-block: 0.75rem;
+      padding-inline: 0.95rem;
+      min-inline-size: 0;
     }
-    .stat-label { font-size: 0.8rem; color: var(--muted); }
-    .stat-val { font-size: 1.05rem; font-weight: 700; margin-top: 0.25rem; word-break: break-all; }
+    .stat-label { font-size: 0.78rem; color: var(--muted); }
+    .stat-val { font-size: 1rem; font-weight: 700; margin-block-start: 0.2rem; overflow-wrap: anywhere; }
 
     .card {
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 12px;
-      padding: 1rem 1.2rem;
+      padding-block: 0.95rem;
+      padding-inline: 1.15rem;
+      min-inline-size: 0;
     }
     .card h2 {
-      margin: 0 0 0.85rem 0;
-      font-size: 1.02rem;
+      margin-block: 0 0.75rem;
+      margin-inline: 0;
+      font-size: 1rem;
       display: flex;
-      align-items: center;
+      flex-wrap: wrap;
+      align-items: safe center;
       justify-content: space-between;
       gap: 0.5rem;
+    }
+
+    /* Native collapsible disclosure (<details>) per Modern Web Guidance */
+    details.disclosure-card {
+      padding-block: 0.8rem;
+      padding-inline: 1.15rem;
+    }
+    details.disclosure-card > summary {
+      list-style: none;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+      cursor: pointer;
+      font-size: 1rem;
+      font-weight: 700;
+      user-select: none;
+    }
+    details.disclosure-card > summary::-webkit-details-marker { display: none; }
+    details.disclosure-card > summary::before {
+      content: "";
+      inline-size: 0.65rem;
+      block-size: 0.65rem;
+      flex-shrink: 0;
+      border-inline-end: 2px solid currentColor;
+      border-block-end: 2px solid currentColor;
+      transform: translateY(-1px) rotate(-45deg);
+      opacity: 0.75;
+    }
+    details.disclosure-card[open] > summary::before {
+      transform: translateY(-2px) rotate(45deg);
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      details.disclosure-card > summary::before {
+        transition: transform 0.2s ease;
+      }
+      details.disclosure-card::details-content {
+        interpolate-size: allow-keywords;
+        overflow: clip;
+        contain: layout;
+        transition: block-size 0.25s ease-in-out, content-visibility 0.25s ease-in-out;
+        transition-behavior: allow-discrete;
+      }
+      details.disclosure-card:not([open])::details-content {
+        block-size: 0;
+      }
+    }
+    .summary-meta {
+      margin-inline-start: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      font-weight: 500;
+    }
+
+    .topo-wrap {
+      margin-block-start: 0.85rem;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--bg);
+      padding: 0.65rem;
+    }
+    .topo-svg {
+      display: block;
+      inline-size: 100%;
+      aspect-ratio: 16 / 9;
+      max-block-size: 400px;
+    }
+    .topo-legend {
+      display: flex;
+      flex-wrap: wrap;
+      flex-wrap: balance;
+      gap: 0.85rem;
+      margin-block-start: 0.55rem;
+      font-size: 0.78rem;
+      color: var(--muted);
+      align-items: center;
+    }
+    .topo-legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+    }
+    .topo-swatch {
+      display: inline-block;
+      inline-size: 1.25rem;
+      block-size: 0;
+      border-block-start: 2.5px solid currentColor;
+    }
+
+    dialog.modal {
+      padding: 0;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--card);
+      color: var(--text);
+      max-inline-size: min(420px, calc(100dvw - 2rem));
+      inline-size: 100%;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+    }
+    dialog.modal::backdrop {
+      background: rgba(15, 20, 28, 0.52);
+      backdrop-filter: blur(2px);
+    }
+    .modal-body {
+      padding: 1.15rem;
+      display: grid;
+      gap: 0.85rem;
+    }
+    .modal-title {
+      margin: 0;
+      font-size: 1rem;
+      font-weight: 700;
+    }
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 0.5rem;
+    }
+
+    .device-name-cell {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      max-inline-size: 180px;
+    }
+    .device-name-text {
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     .form-grid {
@@ -186,17 +328,19 @@
     .checks {
       display: flex;
       flex-wrap: wrap;
-      gap: 1rem;
-      margin-top: 0.8rem;
-      font-size: 0.86rem;
+      flex-wrap: balance;
+      gap: 0.85rem 1.15rem;
+      margin-block-start: 0.8rem;
+      font-size: 0.85rem;
     }
     .checks label { display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer; }
 
     .actions {
       display: flex;
       flex-wrap: wrap;
-      gap: 0.6rem;
-      margin-top: 0.9rem;
+      flex-wrap: balance;
+      gap: 0.55rem;
+      margin-block-start: 0.9rem;
     }
     button {
       padding: 0.5rem 1rem;
@@ -226,7 +370,9 @@
     .table-wrapper {
       overflow: auto;
       max-inline-size: 100%;
-      max-block-size: min(420px, 60vh);
+      max-block-size: min(460px, 62dvh);
+      scrollbar-gutter: stable;
+      overscroll-behavior: contain;
       container-type: inline-size;
       border: 1px solid var(--border);
       border-radius: 8px;
@@ -484,25 +630,45 @@
       </h2>
       <div tabindex="0" role="region" aria-labelledby="peers-caption" class="table-wrapper">
         <table>
-          <caption id="peers-caption">每 5 秒自动发送 Ping 测试延迟与丢包率</caption>
+          <caption id="peers-caption">每 5 秒自动 Ping 延迟与丢包 · 带宽测速与手动打洞仅在点击后执行</caption>
           <thead>
             <tr>
               <th scope="col">虚拟 IP</th>
+              <th scope="col">设备名称</th>
               <th scope="col">节点 ID</th>
               <th scope="col">链路状态</th>
               <th scope="col">打洞策略</th>
               <th scope="col">对端地址</th>
               <th scope="col">5s Ping RTT</th>
               <th scope="col">丢包率</th>
+              <th scope="col">带宽测速 (上/下行)</th>
               <th scope="col">快捷操作</th>
             </tr>
           </thead>
           <tbody id="peers-tbody">
-            <tr><td colspan="8" style="color:var(--muted)">暂无其他在线成员，加入房间后自动显示</td></tr>
+            <tr><td colspan="10" style="color:var(--muted)">暂无其他在线成员，加入房间后自动显示</td></tr>
           </tbody>
         </table>
       </div>
     </section>
+
+    <details class="card disclosure-card" id="topo-card">
+      <summary>
+        <span>网络拓扑图 (点击展开)</span>
+        <span class="summary-meta">
+          <span id="topo-summary" class="pill">0 节点 · 0 条直连</span>
+        </span>
+      </summary>
+      <div class="topo-wrap">
+        <svg id="topo-svg" class="topo-svg" viewBox="0 0 800 420" role="img" aria-label="虚拟局域网实时拓扑图"></svg>
+        <div class="topo-legend">
+          <span class="topo-legend-item" style="color:var(--ok)"><span class="topo-swatch"></span>同局域网直连 (LAN)</span>
+          <span class="topo-legend-item" style="color:var(--accent)"><span class="topo-swatch"></span>公网 P2P 直连 (WAN)</span>
+          <span class="topo-legend-item" style="color:var(--warn)"><span class="topo-swatch" style="border-top-style:dashed;"></span>正在打洞</span>
+          <span style="margin-inline-start:auto;">跳数范围内已覆盖的成员自动免打洞</span>
+        </div>
+      </div>
+    </details>
 
     <section class="card">
       <h2>
@@ -587,6 +753,20 @@
       <pre id="log-box" class="log-box">等待日志输出...</pre>
     </section>
   </main>
+
+  <dialog id="rename-dialog" class="modal">
+    <form method="dialog" class="modal-body" onsubmit="submitRename(event)">
+      <p class="modal-title" id="rename-title">修改设备名称</p>
+      <label class="field">
+        设备名称 (最多 32 字，留空则清除名称)
+        <input id="rename-input" type="text" maxlength="32" placeholder="如：家里群晖NAS / 办公室主力机">
+      </label>
+      <div class="modal-actions">
+        <button type="button" onclick="document.getElementById('rename-dialog').close()">取消</button>
+        <button type="submit" class="primary">保存并同步全房间</button>
+      </div>
+    </form>
+  </dialog>
 
   <script>
     let allLogs = [];
@@ -799,7 +979,8 @@
         'NAT4-SuperBirthday-MultiSocket': 'NAT4 超级生日攻击多套接字',
         'NAT4-SuperBirthday-PortSpray': 'NAT4 全端口超级生日扫射',
         'Dual-Random-NAT4-AggressiveMatrix': '双随机 NAT4 稳态多波矩阵',
-        'P2P-MultiHop': 'P2P 多跳互助转发 (A→B→C)',
+        'P2P-LanHop': '同局域网转发 (免打洞·保护路由表)',
+        'P2P-MultiHop': 'P2P 成员转发 (跳数内已覆盖·免打洞)',
         'WSS-Relay': 'Worker 中继转发',
         'NAT4 Punching': '正在执行 NAT4 打洞...',
       };
@@ -881,6 +1062,7 @@
         const ptbody = document.getElementById('peers-tbody');
         const rows = [];
         if (hasSelf) {
+          const selfName = st.my_device_name || '';
           rows.push(`<tr>
             <th scope="row">
               <span class="vip-cell">
@@ -890,12 +1072,19 @@
                 <button class="copy-btn" onclick="copyIp('${esc(st.my_virtual_ip)}', this)">复制</button>
               </span>
             </th>
+            <td data-label="设备名称">
+              <span class="device-name-cell">
+                <span class="device-name-text" title="${esc(selfName)}">${selfName ? esc(selfName) : '<span style="color:var(--muted);font-weight:400;">未命名</span>'}</span>
+                <button class="copy-btn" onclick="openRenameDialog('${esc(st.my_peer_id || '')}', '${esc(selfName)}', '${esc(st.my_virtual_ip)}', true)">改名</button>
+              </span>
+            </td>
             <td data-label="节点 ID">${esc(st.my_peer_id || '-')}</td>
             <td data-label="链路状态"><span class="pill self">${esc(cnLinkMode('LOCAL'))}</span></td>
             <td data-label="打洞策略">${esc(cnNatType(st.local_nat_type))}</td>
             <td data-label="对端地址">本机虚拟网卡 (nat4punch)</td>
             <td data-label="5s Ping RTT">0.0 ms</td>
             <td data-label="丢包率">0.0%</td>
+            <td data-label="带宽测速" style="color:var(--muted)">-</td>
             <td data-label="操作" style="color:var(--muted)">本机</td>
           </tr>`);
         }
@@ -903,6 +1092,24 @@
           const cls = p.link_mode === 'DIRECT' ? 'ok' : (p.link_mode === 'HOP' ? 'self' : (p.link_mode === 'FAILED' ? 'err' : 'warn'));
           const rtt = p.rtt_ms != null ? p.rtt_ms.toFixed(1) + ' ms' : '-';
           const loss = p.ping_sent > 0 ? p.loss_pct.toFixed(1) + '% (' + p.ping_recv + '/' + p.ping_sent + ')' : '-';
+          const canSpeed = p.link_mode === 'DIRECT' || p.link_mode === 'HOP';
+          let speedHtml = '<span style="color:var(--muted)">-</span>';
+          if (p.speed_testing) {
+            speedHtml = `<span class="pill warn">${esc(p.speed_note || '测速中...')}</span>`;
+          } else if (p.speed_up_mbps != null || p.speed_down_mbps != null) {
+            const up = p.speed_up_mbps != null ? p.speed_up_mbps.toFixed(1) : '-';
+            const dn = p.speed_down_mbps != null ? p.speed_down_mbps.toFixed(1) : '-';
+            speedHtml = `<span style="font-family:var(--mono);font-size:0.8rem;">↑${up} / ↓${dn} Mbps</span>`;
+          } else if (p.speed_note) {
+            speedHtml = `<span style="color:var(--muted);font-size:0.78rem;">${esc(p.speed_note)}</span>`;
+          }
+          const speedBtn = canSpeed
+            ? `<button class="sm" ${p.speed_testing ? 'disabled' : ''} onclick="startSpeedTest('${esc(p.virtual_ip)}')">${p.speed_testing ? '测速中...' : '测速'}</button>`
+            : '';
+          const punchBtn = p.link_mode === 'HOP'
+            ? `<button class="sm" onclick="triggerManualPunch('${esc(p.virtual_ip)}')">手动打洞</button>`
+            : '';
+          const pName = p.device_name || '';
           rows.push(`<tr>
             <th scope="row">
               <span class="vip-cell">
@@ -911,20 +1118,29 @@
                 <button class="copy-btn" onclick="copyIp('${esc(p.virtual_ip)}', this)">复制</button>
               </span>
             </th>
+            <td data-label="设备名称">
+              <span class="device-name-cell">
+                <span class="device-name-text" title="${esc(pName)}">${pName ? esc(pName) : '<span style="color:var(--muted);font-weight:400;">未命名</span>'}</span>
+                <button class="copy-btn" onclick="openRenameDialog('${esc(p.peer_id)}', '${esc(pName)}', '${esc(p.virtual_ip)}', false)">改名</button>
+              </span>
+            </td>
             <td data-label="节点 ID">${esc(p.peer_id)}</td>
             <td data-label="链路状态"><span class="pill ${cls}">${esc(cnLinkMode(p.link_mode))}</span></td>
             <td data-label="打洞策略">${esc(cnStrategy(p.strategy))}</td>
             <td data-label="对端地址">${esc(p.endpoint)}</td>
             <td data-label="5s Ping RTT">${esc(rtt)}</td>
             <td data-label="丢包率">${esc(loss)}</td>
-            <td data-label="快捷操作"><button class="sm" onclick="fillForwardTarget('${esc(p.virtual_ip)}')">转发到此节点</button></td>
+            <td data-label="带宽测速">${speedHtml}</td>
+            <td data-label="快捷操作"><div style="display:flex;gap:0.35rem;flex-wrap:wrap;">${speedBtn}${punchBtn}<button class="sm" onclick="fillForwardTarget('${esc(p.virtual_ip)}')">转发到此节点</button></div></td>
           </tr>`);
         }
         if (!rows.length) {
-          ptbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted)">暂无在线成员，启动虚拟局域网后自动显示</td></tr>';
+          ptbody.innerHTML = '<tr><td colspan="10" style="color:var(--muted)">暂无在线成员，启动虚拟局域网后自动显示</td></tr>';
         } else {
           ptbody.innerHTML = rows.join('');
         }
+        window.__lastMeshStatus = st;
+        updateTopologyGraph(st);
 
         const fwds = st.forwards || [];
         const ftbody = document.getElementById('fwd-tbody');
@@ -1049,6 +1265,149 @@
         btn.textContent = '重试更新';
       }
     }
+
+    async function startSpeedTest(ip) {
+      try {
+        const res = await api('/api/speedtest', 'POST', { target_ip: ip });
+        if (!res.ok) throw new Error(res.error || '发起测速失败');
+        showToast('已开始测试到 ' + ip + ' 的上下行带宽（约 5 秒）...');
+        refreshAll();
+      } catch (e) {
+        showToast('测速失败: ' + e.message, true);
+      }
+    }
+
+    async function triggerManualPunch(ip) {
+      try {
+        const res = await api('/api/vpn/manual-punch', 'POST', { target_ip: ip });
+        if (!res.ok) throw new Error(res.error || '触发手动打洞失败');
+        showToast('已向 ' + ip + ' 触发手动直连打洞，请观察实时日志与状态');
+        refreshAll();
+      } catch (e) {
+        showToast('手动打洞失败: ' + e.message, true);
+      }
+    }
+
+    let renameTargetPeerId = '';
+    function openRenameDialog(peerId, curName, vip, isSelf) {
+      renameTargetPeerId = peerId || '';
+      const dlg = document.getElementById('rename-dialog');
+      document.getElementById('rename-title').textContent =
+        (isSelf ? '修改本机名称' : '远程修改节点名称') + ' (' + vip + ')';
+      const inp = document.getElementById('rename-input');
+      inp.value = curName || '';
+      dlg.showModal();
+      setTimeout(() => { inp.focus(); inp.select(); }, 30);
+    }
+
+    async function submitRename(ev) {
+      ev.preventDefault();
+      const dlg = document.getElementById('rename-dialog');
+      const name = document.getElementById('rename-input').value.trim();
+      try {
+        const res = await api('/api/peer/rename', 'POST', {
+          peer_id: renameTargetPeerId,
+          name,
+        });
+        if (!res.ok) throw new Error(res.error || '改名失败');
+        dlg.close();
+        showToast(name ? ('已更新设备名称为「' + name + '」并同步全房间') : '已清除设备名称');
+        refreshAll();
+      } catch (e) {
+        showToast('改名失败: ' + e.message, true);
+      }
+    }
+
+    function updateTopologyGraph(st) {
+      const nodes = [];
+      if (st.running && st.my_virtual_ip) {
+        nodes.push({
+          ip: st.my_virtual_ip,
+          name: st.my_device_name || '本机',
+          isSelf: true,
+          noFwd: !!st.no_p2p_forward,
+        });
+      }
+      for (const p of (st.peers || [])) {
+        nodes.push({
+          ip: p.virtual_ip,
+          name: p.device_name || p.peer_id,
+          isSelf: false,
+          noFwd: !!p.no_p2p_forward,
+          mode: p.link_mode,
+        });
+      }
+      const edges = st.topology_edges || [];
+      const sumEl = document.getElementById('topo-summary');
+      if (sumEl) sumEl.textContent = nodes.length + ' 节点 · ' + edges.length + ' 条直连';
+
+      const card = document.getElementById('topo-card');
+      if (!card || !card.open) return;
+      const svg = document.getElementById('topo-svg');
+      if (!svg) return;
+
+      if (!nodes.length) {
+        svg.innerHTML = '<text x="400" y="210" text-anchor="middle" fill="var(--muted)" font-size="14">启动虚拟局域网后自动绘制实时拓扑图</text>';
+        return;
+      }
+
+      const cx = 400, cy = 210;
+      const rx = nodes.length === 1 ? 0 : Math.min(280, 150 + nodes.length * 18);
+      const ry = nodes.length === 1 ? 0 : Math.min(145, 95 + nodes.length * 10);
+      const pos = new Map();
+      nodes.forEach((n, idx) => {
+        const angle = -Math.PI / 2 + (2 * Math.PI * idx) / nodes.length;
+        pos.set(n.ip, {
+          x: cx + rx * Math.cos(angle),
+          y: cy + ry * Math.sin(angle),
+        });
+      });
+
+      const parts = [];
+      // 1. Direct LAN & WAN edges
+      for (const e of edges) {
+        const a = pos.get(e.from_ip), b = pos.get(e.to_ip);
+        if (!a || !b) continue;
+        const color = e.is_lan ? 'var(--ok)' : 'var(--accent)';
+        parts.push(`<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${color}" stroke-width="2.5" stroke-opacity="0.88" />`);
+        const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+        const label = (e.rtt_ms != null ? e.rtt_ms.toFixed(1) + 'ms' : '') + (e.is_lan ? ' LAN' : '');
+        if (label.trim()) {
+          parts.push(`<rect x="${(mx - 34).toFixed(1)}" y="${(my - 10).toFixed(1)}" width="68" height="18" rx="9" fill="var(--card)" stroke="${color}" stroke-width="1" />`);
+          parts.push(`<text x="${mx.toFixed(1)}" y="${(my + 3).toFixed(1)}" text-anchor="middle" fill="${color}" font-size="10.5" font-weight="600">${esc(label.trim())}</text>`);
+        }
+      }
+      // 2. Active punching dashed edges
+      for (const pairStr of (st.active_punch_pairs || [])) {
+        const segs = pairStr.split('↔').map(s => s.trim());
+        if (segs.length === 2) {
+          const a = pos.get(segs[0]), b = pos.get(segs[1]);
+          if (a && b) {
+            parts.push(`<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="var(--warn)" stroke-width="2" stroke-dasharray="6 4" />`);
+          }
+        }
+      }
+      // 3. Nodes
+      for (const n of nodes) {
+        const p = pos.get(n.ip);
+        const stroke = n.isSelf ? 'var(--accent)' : (n.mode === 'DIRECT' ? 'var(--ok)' : (n.mode === 'HOP' ? 'var(--accent)' : 'var(--border)'));
+        const sw = n.isSelf ? 3 : 2;
+        parts.push(`<g transform="translate(${p.x.toFixed(1)}, ${p.y.toFixed(1)})">`);
+        parts.push(`<rect x="-66" y="-26" width="132" height="52" rx="10" fill="var(--card)" stroke="${stroke}" stroke-width="${sw}" />`);
+        parts.push(`<text x="0" y="-5" text-anchor="middle" fill="var(--text)" font-size="12" font-weight="700">${esc(n.name.slice(0, 14))}</text>`);
+        parts.push(`<text x="0" y="13" text-anchor="middle" fill="var(--muted)" font-size="10.5" font-family="var(--mono)">${esc(n.ip)}${n.noFwd ? ' ·不转发' : ''}</text>`);
+        parts.push(`</g>`);
+      }
+      svg.innerHTML = parts.join('');
+    }
+
+    document.getElementById('topo-card')?.addEventListener('toggle', () => {
+      if (window.__lastMeshStatus) updateTopologyGraph(window.__lastMeshStatus);
+    });
+    document.getElementById('rename-dialog')?.addEventListener('click', (ev) => {
+      const dlg = ev.currentTarget;
+      if (ev.target === dlg) dlg.close();
+    });
 
     loadSavedConfig().then(refreshAll);
     setInterval(refreshAll, 2000);

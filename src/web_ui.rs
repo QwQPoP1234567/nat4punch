@@ -4,7 +4,7 @@
 
 use crate::mesh::{run_mesh_vpn, MeshOptions};
 use crate::punch::{bind_reusable_udp, PunchConfig};
-use crate::state::AppState;
+use crate::state::{AppState, ControlCmd};
 use crate::stun::{build_nat_profile, DEFAULT_STUN_SERVERS};
 use anyhow::Result;
 use serde::Deserialize;
@@ -52,6 +52,19 @@ struct AddForwardReq {
 #[derive(Deserialize)]
 struct RemoveForwardReq {
     id: u32,
+}
+
+#[derive(Deserialize)]
+struct TargetPeerReq {
+    target_ip: String,
+}
+
+#[derive(Deserialize)]
+struct RenamePeerReq {
+    #[serde(default)]
+    peer_id: String,
+    #[serde(default)]
+    name: String,
 }
 
 /// Spawn the local Web Dashboard HTTP server on `bind_addr` (e.g. 127.0.0.1:17080).
@@ -444,6 +457,69 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                     write_json_err(&mut stream, 500, &e.to_string()).await?;
                 }
             }
+        }
+        ("POST", "/api/speedtest") => {
+            let req: TargetPeerReq = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_json_err(&mut stream, 400, &format!("Invalid JSON: {}", e)).await?;
+                    return Ok(());
+                }
+            };
+            if !state.status.read().await.running {
+                write_json_err(&mut stream, 400, "请先启动虚拟局域网后再测速").await?;
+                return Ok(());
+            }
+            let _ = state.control_tx.send(ControlCmd::RunSpeedTest {
+                target_ip: req.target_ip.trim().to_string(),
+            });
+            write_resp(&mut stream, 200, "application/json; charset=utf-8", br#"{"ok":true}"#).await?;
+        }
+        ("POST", "/api/vpn/manual-punch") => {
+            let req: TargetPeerReq = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_json_err(&mut stream, 400, &format!("Invalid JSON: {}", e)).await?;
+                    return Ok(());
+                }
+            };
+            if !state.status.read().await.running {
+                write_json_err(&mut stream, 400, "请先启动虚拟局域网").await?;
+                return Ok(());
+            }
+            let _ = state.control_tx.send(ControlCmd::ManualPunch {
+                target_ip: req.target_ip.trim().to_string(),
+            });
+            write_resp(&mut stream, 200, "application/json; charset=utf-8", br#"{"ok":true}"#).await?;
+        }
+        ("POST", "/api/peer/rename") => {
+            let req: RenamePeerReq = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_json_err(&mut stream, 400, &format!("Invalid JSON: {}", e)).await?;
+                    return Ok(());
+                }
+            };
+            let clean_name: String = req.name.trim().chars().take(32).collect();
+            let my_id = state.get_or_init_device_id().await;
+            let target_id = if req.peer_id.trim().is_empty() {
+                my_id.clone()
+            } else {
+                req.peer_id.trim().to_string()
+            };
+            if target_id == my_id {
+                state.set_local_device_name(&clean_name).await;
+            }
+            if state.status.read().await.running {
+                let _ = state.control_tx.send(ControlCmd::RenamePeer {
+                    target_peer_id: target_id,
+                    name: clean_name,
+                });
+            } else if target_id != my_id {
+                write_json_err(&mut stream, 400, "请先启动虚拟局域网再修改远程机器名称").await?;
+                return Ok(());
+            }
+            write_resp(&mut stream, 200, "application/json; charset=utf-8", br#"{"ok":true}"#).await?;
         }
         _ => {
             write_resp(&mut stream, 404, "text/plain; charset=utf-8", b"Not Found").await?;

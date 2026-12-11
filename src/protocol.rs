@@ -73,6 +73,8 @@ pub struct PeerSummary {
     pub virtual_ip: String,
     #[serde(default)]
     pub no_p2p_forward: bool,
+    #[serde(default)]
+    pub device_name: String,
 }
 
 /// Port-forwarding rule shared across all peers in the same Mesh room.
@@ -95,6 +97,9 @@ pub struct NeighborLink {
     /// Rolling 5-second throughput load in KB/s (used to balance bandwidth across relays).
     #[serde(default)]
     pub load_kbps: u32,
+    /// Whether this direct link is a same-LAN (private/link-local) connection.
+    #[serde(default)]
+    pub is_lan: bool,
 }
 
 /// JSON signaling messages exchanged over Cloudflare Worker WebSocket.
@@ -238,6 +243,14 @@ pub enum SignalMsg {
         #[serde(default)]
         waiting_count: usize,
     },
+    /// Rename any peer in the room (self or remote peer), persisted in Worker DO and synced to all members.
+    RenamePeer {
+        target_peer_id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
 }
 
 fn default_room_max_hops() -> u8 {
@@ -284,6 +297,10 @@ pub enum FrameType {
     IpPacket = 0x50,
     /// Multi-hop Mesh IPv4 packet with 1-byte Hop-TTL prefix (`[ttl, ipv4_pkt...]`, max 5 hops)
     MeshIp = 0x51,
+    /// Manual on-demand bandwidth speed test bulk data frame (`[ttl, src_vip(4), dst_vip(4), test_id(4), phase(1), seq(4), data...]`)
+    SpeedData = 0x60,
+    /// Manual on-demand bandwidth speed test control/report frame (`[ttl, src_vip(4), dst_vip(4), test_id(4), cmd(1), val_u64(8), dur_ms(4)]`)
+    SpeedCtrl = 0x61,
 }
 
 impl TryFrom<u8> for FrameType {
@@ -305,6 +322,8 @@ impl TryFrom<u8> for FrameType {
             0x43 => Ok(Self::TcpClose),
             0x50 => Ok(Self::IpPacket),
             0x51 => Ok(Self::MeshIp),
+            0x60 => Ok(Self::SpeedData),
+            0x61 => Ok(Self::SpeedCtrl),
             _ => Err(()),
         }
     }

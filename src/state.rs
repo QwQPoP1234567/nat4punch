@@ -30,6 +30,8 @@ pub struct SavedForward {
 pub struct SavedConfig {
     #[serde(default)]
     pub device_id: String,
+    #[serde(default)]
+    pub device_name: String,
     pub room: String,
     #[serde(default)]
     pub password: String,
@@ -62,6 +64,7 @@ impl SavedConfig {
     pub fn default_with_signal(default_signal: &str) -> Self {
         Self {
             device_id: generate_device_id(),
+            device_name: String::new(),
             room: "mynet".to_string(),
             password: String::new(),
             ip: String::new(),
@@ -114,8 +117,10 @@ fn persist_saved_config(cfg: &SavedConfig) {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerSnapshot {
     pub peer_id: String,
+    #[serde(default)]
+    pub device_name: String,
     pub virtual_ip: String,
-    pub link_mode: String, // "DIRECT" | "RELAY" | "PUNCHING" | "OFFLINE"
+    pub link_mode: String, // "DIRECT" | "HOP" | "RELAY" | "QUEUED" | "PUNCHING" | "FAILED" | "OFFLINE"
     pub strategy: String,
     pub endpoint: String,
     pub rtt_ms: Option<f64>,
@@ -124,6 +129,14 @@ pub struct PeerSnapshot {
     pub loss_pct: f64,
     #[serde(default)]
     pub no_p2p_forward: bool,
+    #[serde(default)]
+    pub speed_testing: bool,
+    #[serde(default)]
+    pub speed_up_mbps: Option<f64>,
+    #[serde(default)]
+    pub speed_down_mbps: Option<f64>,
+    #[serde(default)]
+    pub speed_note: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +161,26 @@ pub enum ControlCmd {
         max_mesh_hops: u8,
         preset: String,
     },
+    RunSpeedTest {
+        target_ip: String,
+    },
+    ManualPunch {
+        target_ip: String,
+    },
+    RenamePeer {
+        target_peer_id: String,
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopologyEdge {
+    pub from_ip: String,
+    pub to_ip: String,
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub is_lan: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +208,8 @@ pub struct MeshStatusSnapshot {
     pub room: String,
     pub signal_url: String,
     pub my_peer_id: String,
+    #[serde(default)]
+    pub my_device_name: String,
     pub my_virtual_ip: String,
     pub local_nat_type: String,
     pub e2ee: String,
@@ -187,6 +222,8 @@ pub struct MeshStatusSnapshot {
     pub waiting_punch_count: usize,
     pub log_file: Option<String>,
     pub peers: Vec<PeerSnapshot>,
+    #[serde(default)]
+    pub topology_edges: Vec<TopologyEdge>,
     pub forwards: Vec<ForwardRuleInfo>,
     pub room_forwards: Vec<RoomForwardEntry>,
 }
@@ -237,6 +274,7 @@ impl AppState {
                 room: String::new(),
                 signal_url: saved.signal.clone(),
                 my_peer_id: String::new(),
+                my_device_name: saved.device_name.clone(),
                 my_virtual_ip: String::new(),
                 local_nat_type: "未检测".to_string(),
                 e2ee: "ChaCha20-Poly1305 (E2EE)".to_string(),
@@ -247,6 +285,7 @@ impl AppState {
                 waiting_punch_count: 0,
                 log_file: None,
                 peers: vec![],
+                topology_edges: vec![],
                 forwards: vec![],
                 room_forwards: vec![],
             }),
@@ -258,6 +297,17 @@ impl AppState {
             control_tx,
             remote_forwards: RwLock::new(HashMap::new()),
         })
+    }
+
+    /// Update and persist this machine's custom display name.
+    pub async fn set_local_device_name(&self, name: &str) {
+        let clean: String = name.trim().chars().take(32).collect();
+        {
+            let mut cfg = self.saved_config.write().await;
+            cfg.device_name = clean.clone();
+            persist_saved_config(&cfg);
+        }
+        self.status.write().await.my_device_name = clean;
     }
 
     /// Gracefully stop the active Mesh VPN task and wait for Wintun + WebSocket cleanup.

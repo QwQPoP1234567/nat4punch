@@ -9,6 +9,7 @@ interface PeerAttachment {
   joinedAt: number;
   lastSeen: number;
   noP2pForward?: boolean;
+  deviceName?: string;
   /** 0=Cone+IPv6, 1=Cone, 2=SeqNAT4, 3=PBA-NAT4, 4=RandomNAT4, 5=Unknown */
   natTier?: number;
   hasIpv6?: boolean;
@@ -38,9 +39,9 @@ interface RoomConfig {
 
 const MAX_PEERS_PER_ROOM = 64;
 const SUBNET_PREFIX = "10.66.0.";
-// Strictly evict dead/abruptly-closed peers if no message/keepalive received for 15 seconds
+// Strictly evict dead/abruptly-closed peers if no message/keepalive received for 12 seconds
 // (clients send keepalive every 5 seconds).
-const PEER_STALE_TIMEOUT_MS = 15_000;
+const PEER_STALE_TIMEOUT_MS = 12_000;
 // N4P1 magic bytes + FrameType::IpPacket (0x50)
 const MAGIC_0 = 0x4e; // 'N'
 const MAGIC_1 = 0x34; // '4'
@@ -271,20 +272,62 @@ export class PunchRoom implements DurableObject {
 
   private buildRoster(
     sockets: WebSocket[]
-  ): Array<{ peer_id: string; role: string; virtual_ip: string; no_p2p_forward: boolean }> {
-    const list: Array<{ peer_id: string; role: string; virtual_ip: string; no_p2p_forward: boolean }> = [];
+  ): Array<{
+    peer_id: string;
+    role: string;
+    virtual_ip: string;
+    no_p2p_forward: boolean;
+    device_name: string;
+  }> {
+    const byPeer = new Map<
+      string,
+      {
+        peer_id: string;
+        role: string;
+        virtual_ip: string;
+        no_p2p_forward: boolean;
+        device_name: string;
+        joinedAt: number;
+      }
+    >();
     for (const ws of sockets) {
+      if (ws.readyState !== 1) continue;
       const att = ws.deserializeAttachment() as PeerAttachment | null;
-      if (att) {
-        list.push({
+      if (!att) continue;
+      const prev = byPeer.get(att.peerId);
+      if (!prev || att.joinedAt >= prev.joinedAt) {
+        byPeer.set(att.peerId, {
           peer_id: att.peerId,
           role: att.role,
           virtual_ip: att.virtualIp,
           no_p2p_forward: Boolean(att.noP2pForward),
+          device_name: att.deviceName ?? "",
+          joinedAt: att.joinedAt,
         });
       }
     }
-    return list;
+    return Array.from(byPeer.values()).map(({ joinedAt: _j, ...rest }) => rest);
+  }
+
+  private async ensurePruneAlarm(): Promise<void> {
+    try {
+      const openCount = this.state.getWebSockets().filter((s) => s.readyState === 1).length;
+      if (openCount > 0) {
+        const cur = await this.state.storage.getAlarm();
+        if (!cur || cur < Date.now()) {
+          await this.state.storage.setAlarm(Date.now() + 6_000);
+        }
+      }
+    } catch {}
+  }
+
+  async alarm(): Promise<void> {
+    const alive = this.pruneStaleSockets();
+    if (alive.length > 0) {
+      try {
+        await this.state.storage.setAlarm(Date.now() + 6_000);
+      } catch {}
+    }
   }
 
   private broadcastRoster(sockets: WebSocket[]): void {
@@ -314,7 +357,7 @@ export class PunchRoom implements DurableObject {
     for (const ws of all) {
       const att = ws.deserializeAttachment() as PeerAttachment | null;
       const last = att?.lastSeen ?? att?.joinedAt ?? 0;
-      if (now - last > PEER_STALE_TIMEOUT_MS) {
+      if (ws.readyState !== 1 || now - last > PEER_STALE_TIMEOUT_MS) {
         stale.push({ ws, info: att });
       } else {
         alive.push(ws);
@@ -448,6 +491,9 @@ export class PunchRoom implements DurableObject {
     const role: "initiator" | "responder" =
       existingSockets.length === 0 ? "initiator" : "responder";
     const virtualIp = await this.allocateVirtualIp(existingSockets, peerId, requestedIp);
+    const savedNames =
+      (await this.state.storage.get<Record<string, string>>("device_names")) ?? {};
+    const deviceName = savedNames[peerId] ?? "";
 
     const now = Date.now();
     const attachment: PeerAttachment = {
@@ -457,23 +503,14 @@ export class PunchRoom implements DurableObject {
       joinedAt: now,
       lastSeen: now,
       noP2pForward: false,
+      deviceName,
     };
 
-    const existingPeers: Array<{ peer_id: string; role: string; virtual_ip: string; no_p2p_forward: boolean }> = [];
-    for (const ws of existingSockets) {
-      const att = ws.deserializeAttachment() as PeerAttachment | null;
-      if (att) {
-        existingPeers.push({
-          peer_id: att.peerId,
-          role: att.role,
-          virtual_ip: att.virtualIp,
-          no_p2p_forward: Boolean(att.noP2pForward),
-        });
-      }
-    }
+    const existingPeers = this.buildRoster(existingSockets);
 
     this.state.acceptWebSocket(server);
     server.serializeAttachment(attachment);
+    await this.ensurePruneAlarm();
 
     // Send Welcome with assigned virtual_ip and current peer roster
     server.send(
@@ -621,7 +658,46 @@ export class PunchRoom implements DurableObject {
           if (parsed.type === "punch_done" && sender && typeof parsed.peer_id === "string" && parsed.peer_id.length > 0) {
             const pk = this.pairKey(sender.peerId, parsed.peer_id);
             this.activePunches.delete(pk);
+            this.pendingPunches.delete(pk);
             this.schedulePunches();
+            return;
+          }
+          if (parsed.type === "rename_peer" && sender && typeof parsed.target_peer_id === "string") {
+            const targetId = parsed.target_peer_id.trim();
+            const cleanName = typeof parsed.name === "string" ? parsed.name.trim().slice(0, 32) : "";
+            if (targetId.length > 0) {
+              const names =
+                (await this.state.storage.get<Record<string, string>>("device_names")) ?? {};
+              if (cleanName.length > 0) {
+                names[targetId] = cleanName;
+              } else {
+                delete names[targetId];
+              }
+              await this.state.storage.put("device_names", names);
+
+              for (const sock of sockets) {
+                if (sock.readyState !== 1) continue;
+                const att = sock.deserializeAttachment() as PeerAttachment | null;
+                if (att && att.peerId === targetId) {
+                  att.deviceName = cleanName;
+                  sock.serializeAttachment(att);
+                }
+              }
+
+              const renameMsg = JSON.stringify({
+                type: "rename_peer",
+                target_peer_id: targetId,
+                name: cleanName,
+                from: sender.peerId,
+              });
+              for (const peer of sockets) {
+                if (peer.readyState !== 1) continue;
+                try {
+                  peer.send(renameMsg);
+                } catch {}
+              }
+              this.broadcastRoster(sockets);
+            }
             return;
           }
           if (parsed.type === "peer_config" && sender) {
@@ -754,9 +830,11 @@ export class PunchRoom implements DurableObject {
     }
   }
 
-  async webSocketClose(ws: WebSocket): Promise<void> {
+  private handleSocketDisconnect(ws: WebSocket): void {
     const info = ws.deserializeAttachment() as PeerAttachment | null;
-    const sockets = this.state.getWebSockets().filter((p) => p !== ws);
+    const sockets = this.state
+      .getWebSockets()
+      .filter((p) => p !== ws && p.readyState === 1);
     // Avoid broadcasting peer_left if another newer socket with the exact same peerId already replaced it
     const replaced =
       info?.peerId != null &&
@@ -764,20 +842,17 @@ export class PunchRoom implements DurableObject {
         const a = p.deserializeAttachment() as PeerAttachment | null;
         return a?.peerId === info.peerId;
       });
-    if (!replaced) {
-      if (info?.peerId) {
-        this.neighborCache.delete(info.peerId);
-        this.clearPeerFromScheduler(info.peerId);
-      }
+    if (!replaced && info?.peerId) {
+      this.neighborCache.delete(info.peerId);
+      this.clearPeerFromScheduler(info.peerId);
+      const leftMsg = JSON.stringify({
+        type: "peer_left",
+        peer_id: info.peerId,
+        virtual_ip: info.virtualIp ?? "",
+      });
       for (const peer of sockets) {
         try {
-          peer.send(
-            JSON.stringify({
-              type: "peer_left",
-              peer_id: info?.peerId ?? "peer",
-              virtual_ip: info?.virtualIp ?? "",
-            })
-          );
+          peer.send(leftMsg);
         } catch {
           // Ignore
         }
@@ -787,11 +862,16 @@ export class PunchRoom implements DurableObject {
     this.schedulePunches();
   }
 
+  async webSocketClose(ws: WebSocket): Promise<void> {
+    this.handleSocketDisconnect(ws);
+  }
+
   async webSocketError(ws: WebSocket): Promise<void> {
     try {
       ws.close(1011, "WebSocket error");
     } catch {
       // Ignore
     }
+    this.handleSocketDisconnect(ws);
   }
 }
