@@ -85,8 +85,13 @@ pub async fn punch_hole(
     cfg: &PunchConfig,
 ) -> Result<PunchSuccess> {
     info!(
-        "Starting AGGRESSIVE P2P punch: local={:?} vs remote={:?}",
-        local_profile.nat_type, remote_profile.nat_type
+        "Starting AGGRESSIVE P2P punch: local={:?} vs remote={:?} (sockets={}, waves={}, fanout={}, predict=±{})",
+        local_profile.nat_type,
+        remote_profile.nat_type,
+        cfg.birthday_sockets,
+        cfg.birthday_waves,
+        cfg.fanout_per_socket,
+        cfg.predict_window
     );
 
     // Stage 1: Same-LAN direct shortcut (fast, 400ms)
@@ -163,20 +168,31 @@ pub async fn punch_hole(
     let pre_punch_ttl = if cfg.low_ttl > 0 { cfg.low_ttl } else { 4 };
 
     // Stage 3.5: RFC 4787 Port Preservation Strike (when either side is Symmetric NAT)
-    // Many consumer routers & carrier CGNATs preserve local source port (`ext_port == local_port`)
-    // when unused. Both peers deterministically bind the exact same 48 high ports derived from
-    // `session_id` and punch each other's matching ports — instant <1s hit even for dual NAT4!
+    // Scale shared port count with preset (mild=32, aggressive=48, extreme=96).
     if local_profile.nat_type.is_symmetric() || remote_profile.nat_type.is_symmetric() {
+        let pp_ports = if cfg.birthday_sockets >= 1024 {
+            96
+        } else if cfg.birthday_sockets <= 256 {
+            32
+        } else {
+            48
+        };
+        let pp_timeout = if cfg.birthday_sockets >= 1024 {
+            Duration::from_millis(2400)
+        } else {
+            Duration::from_millis(1800)
+        };
         info!(
-            "Stage 3.5 (PortPreservation-Strike): binding 48 deterministic shared source ports -> {}",
-            remote_ip
+            "Stage 3.5 (PortPreservation-Strike): binding {} deterministic shared source ports -> {}",
+            pp_ports, remote_ip
         );
         if let Ok(ok) = port_preservation_strike(
             session_id,
             is_initiator,
             remote_ip,
+            pp_ports,
             pre_punch_ttl,
-            Duration::from_millis(1800),
+            pp_timeout,
         )
         .await
         {
@@ -241,6 +257,15 @@ pub async fn punch_hole(
         ));
     }
 
+    // Sweep pacing scales with preset: mild=36 (~1800/s), aggressive=52 (~2600/s), extreme=80 (~4000/s)
+    let sweep_batch = if cfg.birthday_sockets >= 1024 {
+        80usize
+    } else if cfg.birthday_sockets <= 256 {
+        36usize
+    } else {
+        52usize
+    };
+
     // Stage 5: CGNAT Port Block Allocation (PBA) Progressive Expanding Sweep!
     // Because STUN samples only observe a subset of the true CGNAT block (which may be
     // 1024 / 2048 / 4096 / 8192 ports wide), progressively expand margins: ±512 -> ±2048 -> ±4096!
@@ -256,19 +281,21 @@ pub async fn punch_hole(
                 let block_targets = generate_range_ports(remote_ip, lo, hi, block_len);
                 let ring_timeout = Duration::from_millis(2000 + (idx as u64) * 400);
                 info!(
-                    "Stage 5 ({} ring {}/3, ±{}): sweeping ALL {} ports in [{}..={}] from Cone socket",
+                    "Stage 5 ({} ring {}/3, ±{}): sweeping ALL {} ports in [{}..={}] from Cone socket (batch={})",
                     strategy,
                     idx + 1,
                     margin,
                     block_targets.len(),
                     lo,
-                    hi
+                    hi,
+                    sweep_batch
                 );
                 if let Ok(ok) = single_socket_continuous_sweep(
                     session_id,
                     is_initiator,
                     local_v4.clone(),
                     &block_targets,
+                    sweep_batch,
                     ring_timeout,
                     strategy,
                 )
@@ -286,7 +313,7 @@ pub async fn punch_hole(
                 let sock_count = if local_profile.nat_type.is_predictable() {
                     cfg.predict_sockets.max(8)
                 } else {
-                    cfg.birthday_sockets.min(128)
+                    cfg.birthday_sockets.min(512)
                 };
                 let fanout = cfg.fanout_per_socket.max(24);
                 let block_targets =
@@ -327,21 +354,26 @@ pub async fn punch_hole(
 
     if local_is_unpredictable && !remote_is_unpredictable {
         // Local is PBA or Random NAT4, Remote is Cone or Sequential NAT4:
-        // Keep a steady pool of 256-384 sockets open for 24s (covering both Remote's PBA rings
-        // and full-range 52,000-port continuous sweep with zero stage desync!).
+        // Honor full preset socket count (mild=256, aggressive=512, extreme=1024)!
         let targets = build_predicted_targets(remote_ip, remote_profile, cfg.predict_window.min(8));
         let is_local_pba = matches!(local_profile.nat_type, NatType::SymmetricPortBlock { .. });
         let sock_count = if is_local_pba {
-            cfg.birthday_sockets.clamp(128, 256)
+            (cfg.birthday_sockets / 2).max(128)
         } else {
-            cfg.birthday_sockets.clamp(256, 384)
+            cfg.birthday_sockets.max(128)
         };
         let strategy = if is_local_pba {
             "NAT4-PBA-vs-Cone-Punch"
         } else {
             "NAT4-SuperBirthday-MultiSocket"
         };
-        let total_window = Duration::from_secs(24);
+        let total_window = if cfg.birthday_sockets >= 1024 {
+            Duration::from_secs(28)
+        } else if cfg.birthday_sockets <= 256 {
+            Duration::from_secs(18)
+        } else {
+            Duration::from_secs(24)
+        };
         info!(
             "Stage 6A ({}): holding {} steady sockets for {}s (low-TTL={} pre-punch) -> {} remote predicted targets",
             strategy,
@@ -370,11 +402,16 @@ pub async fn punch_hole(
 
     if !local_is_unpredictable && remote_is_unpredictable {
         // Local is Cone or Sequential NAT4, Remote is Random/PBA NAT4:
-        // Continuously sweep 52,000 unique uniformly-shuffled ports across 1024..=65535 (~2600 pkt/s
-        // over 20s). With 256-384 steady remote sockets, birthday collision probability > 99.9999%!
+        // Mild=28k ports (16s), Aggressive=52k ports (20s), Extreme=ALL 64,512 ports (24s @ ~4000 pkt/s)!
         let strategy = "NAT4-SuperBirthday-PortSpray";
-        let total_window = Duration::from_secs(20);
-        let mut targets = Vec::with_capacity(53000);
+        let (sweep_count, total_window) = if cfg.birthday_sockets >= 1024 {
+            (64512usize, Duration::from_secs(24))
+        } else if cfg.birthday_sockets <= 256 {
+            (28000usize, Duration::from_secs(16))
+        } else {
+            (52000usize, Duration::from_secs(20))
+        };
+        let mut targets = Vec::with_capacity(sweep_count + 16);
         if let Some(p) = remote_profile.last_public_port {
             targets.push(SocketAddr::new(IpAddr::V4(remote_ip), p));
         }
@@ -383,19 +420,22 @@ pub async fn punch_hole(
                 targets.push(s);
             }
         }
-        targets.extend(generate_birthday_ports(remote_ip, 52000));
+        targets.extend(generate_birthday_ports(remote_ip, sweep_count));
         info!(
-            "Stage 6B ({}): continuous full-range sweep of {} unique ports on {} for {}s",
+            "Stage 6B ({}): continuous full-range sweep of {} unique ports on {} for {}s (batch={}, ~{} pkt/s)",
             strategy,
             targets.len(),
             remote_ip,
-            total_window.as_secs()
+            total_window.as_secs(),
+            sweep_batch,
+            sweep_batch * 50
         );
         if let Ok(ok) = single_socket_continuous_sweep(
             session_id,
             is_initiator,
             local_v4.clone(),
             &targets,
+            sweep_batch,
             total_window,
             strategy,
         )
@@ -407,16 +447,16 @@ pub async fn punch_hole(
     }
 
     // Stage 6C: Dual Pure-Random NAT4 — Steady Multi-Wave Birthday Fanout Matrix
-    // 4 waves x 5s each with low-TTL pre-punch and gentle keepalive cadence to avoid CGNAT drop.
+    // Honors preset waves (mild=2, aggressive=4, extreme=6), sockets (256/512/1024), and fanout (8/16/32).
     let strategy = "Dual-Random-NAT4-AggressiveMatrix";
-    let waves = cfg.birthday_waves.max(4);
-    let fanout = cfg.fanout_per_socket.max(24);
+    let waves = cfg.birthday_waves.max(2);
+    let fanout = cfg.fanout_per_socket.max(8);
     warn!(
         "Stage 6C ({}): both peers are full-range random NAT4; launching {} steady fanout waves ({} sockets x {} fanout/socket, low-TTL={})",
         strategy, waves, cfg.birthday_sockets, fanout, pre_punch_ttl
     );
     for wave in 1..=waves {
-        let total_targets = (cfg.birthday_sockets * fanout).min(24576);
+        let total_targets = (cfg.birthday_sockets * fanout).min(64512);
         let targets = generate_birthday_ports(remote_ip, total_targets);
         info!(
             "Stage 6C wave {}/{}: {} sockets fanning out across {} random ports",
@@ -543,13 +583,14 @@ async fn port_preservation_strike(
     session_id: u64,
     is_initiator: bool,
     remote_ip: Ipv4Addr,
+    port_count: usize,
     low_ttl: u32,
     overall_timeout: Duration,
 ) -> Result<PunchSuccess> {
     let strategy = "PortPreservation-Strike";
-    let mut ports = Vec::with_capacity(48);
+    let mut ports = Vec::with_capacity(port_count);
     let mut state = session_id ^ 0x9e37_79b9_7f4a_7c15;
-    while ports.len() < 48 {
+    while ports.len() < port_count {
         // SplitMix64 deterministic PRNG so both peers pick the exact same port set
         state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = state;
@@ -671,6 +712,7 @@ async fn single_socket_continuous_sweep(
     is_initiator: bool,
     socket: Arc<UdpSocket>,
     targets: &[SocketAddr],
+    batch_size: usize,
     overall_timeout: Duration,
     strategy: &str,
 ) -> Result<PunchSuccess> {
@@ -682,12 +724,12 @@ async fn single_socket_continuous_sweep(
     let send_sock = socket.clone();
     let targets_owned = targets.to_vec();
     let syn_clone = syn_pkt.clone();
+    let batch = batch_size.max(16);
 
     let sender = tokio::spawn(async move {
-        let batch_size = 52usize;
         let mut cursor = 0usize;
         while !*stop_rx.borrow() && !targets_owned.is_empty() {
-            for _ in 0..batch_size {
+            for _ in 0..batch {
                 let t = targets_owned[cursor];
                 cursor += 1;
                 if cursor >= targets_owned.len() {

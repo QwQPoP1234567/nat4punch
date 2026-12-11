@@ -187,12 +187,16 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                 )
                 .await;
 
-            let (birthday_sockets, birthday_waves, fanout, predict_window, predict_sockets) =
+            let (preset_label, birthday_sockets, birthday_waves, fanout, predict_window, predict_sockets) =
                 match req.preset.as_str() {
-                    "extreme" => (1024, 5, 24, 128, 20),
-                    "mild" => (256, 2, 8, 32, 6),
-                    _ => (512, 3, 16, 64, 12),
+                    "extreme" => ("狂暴模式 (extreme)", 1024, 6, 32, 128, 24),
+                    "mild" => ("温和模式 (mild)", 256, 2, 8, 32, 6),
+                    _ => ("激进模式 (aggressive)", 512, 4, 16, 64, 12),
                 };
+            info!(
+                "已应用打洞档位: {} -> sockets={}, waves={}, fanout={}, predict=±{}",
+                preset_label, birthday_sockets, birthday_waves, fanout, predict_window
+            );
 
             let (stop_tx, stop_rx) = watch::channel(false);
             let st_clone = state.clone();
