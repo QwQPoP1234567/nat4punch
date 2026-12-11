@@ -1,6 +1,6 @@
 [package]
 name = "nat4punch"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 description = "E2EE Multi-Peer Mesh VPN & Aggressive NAT4 Hole-Punching Tool (Windows / Linux / Synology / Android)"
 

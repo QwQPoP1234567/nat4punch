@@ -161,7 +161,8 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
 
     let peers: PeerTable = Arc::new(RwLock::new(HashMap::new()));
     let id_to_ip: PeerIdIndex = Arc::new(RwLock::new(HashMap::new()));
-    let peer_tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+    let peer_tasks: Arc<Mutex<HashMap<String, JoinHandle<()>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
     // Broadcast our current local port forwards to everyone in the room immediately
     broadcast_local_forwards(&opts.app_state, &ws_tx, &my_peer_id, my_virtual_ip, None).await;
@@ -406,10 +407,13 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                 }
             }
             SignalMsg::PeerLeft { peer_id, .. } => {
+                if let Some(h) = peer_tasks.lock().await.remove(&peer_id) {
+                    h.abort();
+                }
                 opts.app_state.remove_remote_forwards(&peer_id).await;
                 if let Some(vip) = id_to_ip.write().await.remove(&peer_id) {
                     peers.write().await.remove(&vip);
-                    info!("Peer '{}' ({}) left the Mesh room", peer_id, vip);
+                    info!("Peer '{}' ({}) left the Mesh room (punch task aborted)", peer_id, vip);
                     sync_peers_to_app_state(&peers, &opts.app_state).await;
                 }
             }
@@ -448,7 +452,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
     status_handle.abort();
     {
         let mut tasks = peer_tasks.lock().await;
-        for h in tasks.drain(..) {
+        for (_, h) in tasks.drain() {
             h.abort();
         }
     }
@@ -578,7 +582,7 @@ async fn register_and_punch_peer(
     remote_vip: Ipv4Addr,
     peers: PeerTable,
     id_to_ip: PeerIdIndex,
-    peer_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    peer_tasks: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     ws_tx: mpsc::UnboundedSender<Message>,
     tx_to_os: mpsc::UnboundedSender<Vec<u8>>,
     cipher: E2eeCipher,
@@ -623,6 +627,8 @@ async fn register_and_punch_peer(
         remote_vip, remote_peer_id
     );
 
+    let remote_peer_id_key = remote_peer_id.clone();
+    let peer_tasks_for_cleanup = peer_tasks.clone();
     let task_handle = tokio::spawn(async move {
         let is_initiator = my_peer_id < remote_peer_id;
         let mut attempt = 0u32;
@@ -709,18 +715,15 @@ async fn register_and_punch_peer(
                 Ok(Some(p)) => p,
                 _ => {
                     warn!(
-                        "[Mesh {}] 等待对端 {} 的 Profile 超时 (20s)，15 秒后自动重试",
+                        "[Mesh {}] 等待对端 {} 的 Profile 超时 (20s)，判定对端已下线并移出在线列表",
                         remote_vip, remote_peer_id
                     );
-                    if let Some(st) = peers.write().await.get_mut(&remote_vip) {
-                        if !enable_relay {
-                            st.route = PeerRoute::Failed("对端信令无响应(等待重试)".to_string());
-                        }
-                    }
+                    app_state.remove_remote_forwards(&remote_peer_id).await;
+                    id_to_ip.write().await.remove(&remote_peer_id);
+                    peers.write().await.remove(&remote_vip);
+                    peer_tasks_for_cleanup.lock().await.remove(&remote_peer_id);
                     sync_peers_to_app_state(&peers, &app_state).await;
-                    // Wake early if remote peer sends a new Profile
-                    let _ = timeout(Duration::from_secs(15), sig_rx.recv()).await;
-                    continue;
+                    return;
                 }
             };
 
@@ -762,18 +765,31 @@ async fn register_and_punch_peer(
             }
 
             let mut peer_rtt_ms: Option<u32> = None;
-            let mut local_sync_rtt_ms: u32 = 0;
-            if let Ok(Some(SignalMsg::PunchReady {
-                fresh_port: rp_opt,
-                rtt_ms: prtt,
-                ..
-            })) = timeout(Duration::from_secs(12), sig_rx.recv()).await
-            {
-                local_sync_rtt_ms = ready_sent_at.elapsed().as_millis().min(2000) as u32;
-                if let Some(rp) = rp_opt {
-                    remote_profile.last_public_port = Some(rp);
+            let local_sync_rtt_ms: u32;
+            match timeout(Duration::from_secs(12), sig_rx.recv()).await {
+                Ok(Some(SignalMsg::PunchReady {
+                    fresh_port: rp_opt,
+                    rtt_ms: prtt,
+                    ..
+                })) => {
+                    local_sync_rtt_ms = ready_sent_at.elapsed().as_millis().min(2000) as u32;
+                    if let Some(rp) = rp_opt {
+                        remote_profile.last_public_port = Some(rp);
+                    }
+                    peer_rtt_ms = prtt;
                 }
-                peer_rtt_ms = prtt;
+                _ => {
+                    warn!(
+                        "[Mesh {}] 等待对端 {} 的 PunchReady 超时 (12s)，判定对端已下线并移出在线列表",
+                        remote_vip, remote_peer_id
+                    );
+                    app_state.remove_remote_forwards(&remote_peer_id).await;
+                    id_to_ip.write().await.remove(&remote_peer_id);
+                    peers.write().await.remove(&remote_vip);
+                    peer_tasks_for_cleanup.lock().await.remove(&remote_peer_id);
+                    sync_peers_to_app_state(&peers, &app_state).await;
+                    return;
+                }
             }
 
             // DCUtR RTT-compensated synchronized start:
@@ -989,7 +1005,9 @@ async fn register_and_punch_peer(
             }
         }
     });
-    peer_tasks.lock().await.push(task_handle);
+    if let Some(old) = peer_tasks.lock().await.insert(remote_peer_id_key, task_handle) {
+        old.abort();
+    }
 }
 
 async fn refresh_recent_ports(
