@@ -34,6 +34,8 @@ struct StartVpnReq {
     disable_upnp: bool,
     #[serde(default)]
     enable_relay: bool,
+    #[serde(default)]
+    no_p2p_forward: bool,
 }
 
 fn default_preset() -> String {
@@ -184,6 +186,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                     req.disable_ipv6,
                     req.disable_upnp,
                     req.enable_relay,
+                    req.no_p2p_forward,
                 )
                 .await;
 
@@ -224,6 +227,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                     stage_timeout: Duration::from_secs(4),
                 },
                 enable_relay: req.enable_relay,
+                no_p2p_forward: req.no_p2p_forward,
                 app_state: st_clone.clone(),
                 stop_rx: Some(stop_rx),
             };
@@ -242,6 +246,85 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
             state.stop_vpn().await;
             info!("Mesh VPN stopped via Web UI");
             write_json_ok(&mut stream, "Mesh VPN stopped").await?;
+        }
+        ("POST", "/api/vpn/live-config") => {
+            #[derive(Deserialize)]
+            struct LiveCfgReq {
+                #[serde(default = "default_preset")]
+                preset: String,
+                #[serde(default)]
+                disable_ipv6: bool,
+                #[serde(default)]
+                disable_upnp: bool,
+                #[serde(default)]
+                no_p2p_forward: bool,
+            }
+            let req: LiveCfgReq = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_json_err(&mut stream, 400, &format!("参数错误: {}", e)).await?;
+                    return Ok(());
+                }
+            };
+            state
+                .apply_live_config(
+                    req.preset.clone(),
+                    req.disable_ipv6,
+                    req.disable_upnp,
+                    req.no_p2p_forward,
+                )
+                .await;
+            write_json_ok(&mut stream, "配置已立即生效并保存（无需断开重连）").await?;
+        }
+        ("POST", "/api/vpn/no-forward") => {
+            #[derive(Deserialize)]
+            struct NoFwdReq {
+                no_p2p_forward: bool,
+            }
+            let req: NoFwdReq = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_json_err(&mut stream, 400, &format!("参数错误: {}", e)).await?;
+                    return Ok(());
+                }
+            };
+            state.set_local_no_p2p_forward(req.no_p2p_forward).await;
+            write_json_ok(
+                &mut stream,
+                if req.no_p2p_forward {
+                    "已禁止从本机进行 P2P 转发，并同步给房间内所有成员"
+                } else {
+                    "已允许本机参与 P2P 互助转发，并同步给房间内所有成员"
+                },
+            )
+            .await?;
+        }
+        ("POST", "/api/room/config") => {
+            #[derive(Deserialize)]
+            struct PushRoomCfgReq {
+                #[serde(default)]
+                no_p2p_forward_all: bool,
+                #[serde(default = "default_hops_req")]
+                max_mesh_hops: u8,
+                #[serde(default)]
+                preset: String,
+            }
+            fn default_hops_req() -> u8 {
+                5
+            }
+            let req: PushRoomCfgReq = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_json_err(&mut stream, 400, &format!("参数错误: {}", e)).await?;
+                    return Ok(());
+                }
+            };
+            if !state.status.read().await.running {
+                write_json_err(&mut stream, 400, "请先启动并加入房间后再下发配置给所有人").await?;
+                return Ok(());
+            }
+            state.push_room_config(req.no_p2p_forward_all, req.max_mesh_hops, req.preset);
+            write_json_ok(&mut stream, "已通过 Cloudflare Worker 下发配置给房间内所有成员").await?;
         }
         ("POST", "/api/forwards/add") => {
             let req: AddForwardReq = match serde_json::from_slice(&body) {
@@ -281,6 +364,56 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
             };
             state.remove_forward(req.id).await;
             write_json_ok(&mut stream, "removed").await?;
+        }
+        ("GET", "/api/update/check") => match crate::updater::check_latest_release().await {
+            Ok(info) => {
+                let json = serde_json::to_vec(&info)?;
+                write_resp(&mut stream, 200, "application/json; charset=utf-8", &json).await?;
+            }
+            Err(e) => {
+                write_json_err(&mut stream, 500, &e.to_string()).await?;
+            }
+        },
+        ("POST", "/api/update/apply") => {
+            #[derive(Deserialize)]
+            struct ApplyUpdateReq {
+                download_url: String,
+            }
+            let req: ApplyUpdateReq = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_json_err(&mut stream, 400, &format!("参数错误: {}", e)).await?;
+                    return Ok(());
+                }
+            };
+            let (platform, action_mode, _) = crate::updater::detect_platform_and_suffix();
+            match crate::updater::download_and_apply(&req.download_url).await {
+                Ok((msg, apk_path)) => {
+                    let resp = serde_json::json!({
+                        "ok": true,
+                        "message": msg,
+                        "platform": platform,
+                        "action_mode": action_mode,
+                        "apk_path": apk_path,
+                    })
+                    .to_string();
+                    write_resp(&mut stream, 200, "application/json; charset=utf-8", resp.as_bytes())
+                        .await?;
+                    // On Windows / Linux auto_install, gracefully stop VPN and exit so relaunched binary takes over
+                    if action_mode == "auto_install" {
+                        let st_exit = state.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(600)).await;
+                            st_exit.stop_vpn().await;
+                            std::process::exit(0);
+                        });
+                    }
+                }
+                Err(e) => {
+                    warn!("自动更新失败: {}", e);
+                    write_json_err(&mut stream, 500, &e.to_string()).await?;
+                }
+            }
         }
         _ => {
             write_resp(&mut stream, 404, "text/plain; charset=utf-8", b"Not Found").await?;

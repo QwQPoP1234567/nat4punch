@@ -45,6 +45,8 @@ pub struct SavedConfig {
     #[serde(default)]
     pub enable_relay: bool,
     #[serde(default)]
+    pub no_p2p_forward: bool,
+    #[serde(default)]
     pub forwards: Vec<SavedForward>,
 }
 
@@ -68,6 +70,7 @@ impl SavedConfig {
             disable_ipv6: false,
             disable_upnp: false,
             enable_relay: false,
+            no_p2p_forward: false,
             forwards: vec![],
         }
     }
@@ -119,6 +122,32 @@ pub struct PeerSnapshot {
     pub ping_sent: u64,
     pub ping_recv: u64,
     pub loss_pct: f64,
+    #[serde(default)]
+    pub no_p2p_forward: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomConfigSnapshot {
+    pub no_p2p_forward_all: bool,
+    pub max_mesh_hops: u8,
+    pub preset: String,
+    pub updated_by: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ControlCmd {
+    SetLocalNoForward(bool),
+    SetLiveConfig {
+        preset: String,
+        disable_ipv6: bool,
+        disable_upnp: bool,
+        no_p2p_forward: bool,
+    },
+    PushRoomConfig {
+        no_p2p_forward_all: bool,
+        max_mesh_hops: u8,
+        preset: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +179,8 @@ pub struct MeshStatusSnapshot {
     pub local_nat_type: String,
     pub e2ee: String,
     pub relay_enabled: bool,
+    pub no_p2p_forward: bool,
+    pub room_config: Option<RoomConfigSnapshot>,
     pub log_file: Option<String>,
     pub peers: Vec<PeerSnapshot>,
     pub forwards: Vec<ForwardRuleInfo>,
@@ -182,6 +213,9 @@ pub struct AppState {
     /// Broadcast trigger whenever local port-forwarding rules change (so Mesh syncs to room).
     pub forwards_notify: broadcast::Sender<()>,
 
+    /// Live control channel from Web UI -> running Mesh loop (hot-toggle no_p2p_forward / push room config).
+    pub control_tx: broadcast::Sender<ControlCmd>,
+
     /// Port-forwarding rules announced by other peers in the room (keyed by remote peer_id).
     remote_forwards: RwLock<HashMap<String, Vec<RoomForwardEntry>>>,
 }
@@ -190,6 +224,7 @@ impl AppState {
     pub fn new(default_signal: &str) -> Arc<Self> {
         let saved = load_saved_config(default_signal);
         let (forwards_notify, _) = broadcast::channel(32);
+        let (control_tx, _) = broadcast::channel(32);
         Arc::new(Self {
             logs: StdRwLock::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             log_file: StdRwLock::new(None),
@@ -202,6 +237,8 @@ impl AppState {
                 local_nat_type: "未检测".to_string(),
                 e2ee: "ChaCha20-Poly1305 (E2EE)".to_string(),
                 relay_enabled: saved.enable_relay,
+                no_p2p_forward: saved.no_p2p_forward,
+                room_config: None,
                 log_file: None,
                 peers: vec![],
                 forwards: vec![],
@@ -212,6 +249,7 @@ impl AppState {
             forwards: Mutex::new(HashMap::new()),
             next_fwd_id: AtomicU32::new(1),
             forwards_notify,
+            control_tx,
             remote_forwards: RwLock::new(HashMap::new()),
         })
     }
@@ -321,6 +359,7 @@ impl AppState {
         disable_ipv6: bool,
         disable_upnp: bool,
         enable_relay: bool,
+        no_p2p_forward: bool,
     ) {
         let mut cfg = self.saved_config.write().await;
         cfg.room = room;
@@ -331,7 +370,61 @@ impl AppState {
         cfg.disable_ipv6 = disable_ipv6;
         cfg.disable_upnp = disable_upnp;
         cfg.enable_relay = enable_relay;
+        cfg.no_p2p_forward = no_p2p_forward;
         persist_saved_config(&cfg);
+    }
+
+    pub async fn set_local_no_p2p_forward(&self, val: bool) {
+        {
+            let mut cfg = self.saved_config.write().await;
+            cfg.no_p2p_forward = val;
+            persist_saved_config(&cfg);
+        }
+        self.status.write().await.no_p2p_forward = val;
+        let _ = self.control_tx.send(ControlCmd::SetLocalNoForward(val));
+    }
+
+    pub async fn apply_live_config(
+        &self,
+        preset: String,
+        disable_ipv6: bool,
+        disable_upnp: bool,
+        no_p2p_forward: bool,
+    ) {
+        {
+            let mut cfg = self.saved_config.write().await;
+            cfg.preset = preset.clone();
+            cfg.disable_ipv6 = disable_ipv6;
+            cfg.disable_upnp = disable_upnp;
+            cfg.no_p2p_forward = no_p2p_forward;
+            persist_saved_config(&cfg);
+        }
+        self.status.write().await.no_p2p_forward = no_p2p_forward;
+        let _ = self.control_tx.send(ControlCmd::SetLiveConfig {
+            preset,
+            disable_ipv6,
+            disable_upnp,
+            no_p2p_forward,
+        });
+    }
+
+    pub fn push_room_config(&self, no_p2p_forward_all: bool, max_mesh_hops: u8, preset: String) {
+        let _ = self.control_tx.send(ControlCmd::PushRoomConfig {
+            no_p2p_forward_all,
+            max_mesh_hops: max_mesh_hops.clamp(1, 5),
+            preset,
+        });
+    }
+
+    pub async fn update_saved_preset(&self, preset: &str) {
+        if preset.is_empty() {
+            return;
+        }
+        let mut cfg = self.saved_config.write().await;
+        if cfg.preset != preset {
+            cfg.preset = preset.to_string();
+            persist_saved_config(&cfg);
+        }
     }
 
     async fn sync_forwards_to_disk(&self) {

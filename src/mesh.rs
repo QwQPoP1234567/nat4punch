@@ -9,7 +9,7 @@ use crate::protocol::{
     NeighborLink, PeerSummary, SignalMsg,
 };
 use crate::punch::{bind_reusable_udp, punch_hole, PunchConfig};
-use crate::state::{AppState, PeerSnapshot};
+use crate::state::{AppState, ControlCmd, PeerSnapshot, RoomConfigSnapshot};
 use crate::stun::{build_nat_profile, merge_nat_samples, stun_query};
 use crate::tun_dev::open_tun_device;
 use crate::tunnel::connect_signal_ws;
@@ -17,7 +17,7 @@ use anyhow::{anyhow, Result};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{lookup_host, UdpSocket};
@@ -38,6 +38,8 @@ pub struct MeshOptions {
     pub punch_cfg: PunchConfig,
     /// Default false (relay disabled by default in all modes).
     pub enable_relay: bool,
+    /// If true, refuse to act as a P2P transit forwarder for other peers in the room.
+    pub no_p2p_forward: bool,
     pub app_state: Arc<AppState>,
     /// Optional graceful stop signal (used by Web UI Stop/Restart so Wintun & WS close cleanly).
     pub stop_rx: Option<watch::Receiver<bool>>,
@@ -71,7 +73,40 @@ struct PeerState {
     bytes_window: Arc<AtomicU64>,
     /// Last 5s rolling load in KB/s.
     load_kbps: u32,
+    /// Whether this peer has disallowed P2P transit forwarding through itself.
+    no_p2p_forward: bool,
     sig_tx: mpsc::UnboundedSender<SignalMsg>,
+}
+
+fn apply_preset_to_punch_cfg(cfg: &mut PunchConfig, preset: &str) {
+    match preset {
+        "extreme" => {
+            cfg.birthday_sockets = 1024;
+            cfg.birthday_waves = 6;
+            cfg.fanout_per_socket = 32;
+            cfg.predict_window = 128;
+            cfg.predict_sockets = 24;
+        }
+        "mild" => {
+            cfg.birthday_sockets = 256;
+            cfg.birthday_waves = 2;
+            cfg.fanout_per_socket = 8;
+            cfg.predict_window = 32;
+            cfg.predict_sockets = 6;
+        }
+        "aggressive" => {
+            cfg.birthday_sockets = 512;
+            cfg.birthday_waves = 4;
+            cfg.fanout_per_socket = 16;
+            cfg.predict_window = 64;
+            cfg.predict_sockets = 12;
+        }
+        _ => {}
+    }
+}
+
+fn is_no_p2p_forward(local: &AtomicBool, room_all: &AtomicBool) -> bool {
+    local.load(AtomicOrdering::Relaxed) || room_all.load(AtomicOrdering::Relaxed)
 }
 
 #[derive(Clone, Debug)]
@@ -320,15 +355,17 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
         st.my_virtual_ip = my_virtual_ip.to_string();
         st.e2ee = "ChaCha20-Poly1305 (E2EE)".to_string();
         st.relay_enabled = opts.enable_relay;
+        st.no_p2p_forward = opts.no_p2p_forward;
         st.peers.clear();
     }
 
     info!("========================================================");
     info!("  虚拟局域网已启动! 本机虚拟 IP: {}/24", my_virtual_ip);
     info!(
-        "  房间: {} | 加密: ChaCha20-Poly1305 (E2EE) | 中继: {}",
+        "  房间: {} | 加密: ChaCha20-Poly1305 (E2EE) | 中继: {} | P2P转发: {}",
         opts.room,
-        if opts.enable_relay { "已开启" } else { "已关闭(纯直连)" }
+        if opts.enable_relay { "已开启" } else { "已关闭(纯直连)" },
+        if opts.no_p2p_forward { "已禁止(不替他人接力)" } else { "允许(最多5跳)" }
     );
     info!("========================================================");
 
@@ -338,9 +375,25 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
     let peer_tasks: Arc<Mutex<HashMap<String, JoinHandle<()>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
+    // Live hot-reloadable runtime config atomics (updated immediately by Web UI or Worker room_config)
+    let local_no_fwd = Arc::new(AtomicBool::new(opts.no_p2p_forward));
+    let room_no_fwd_all = Arc::new(AtomicBool::new(false));
+    let max_hops_atomic = Arc::new(AtomicU8::new(MAX_MESH_HOPS));
+    let live_punch_cfg = Arc::new(RwLock::new(opts.punch_cfg.clone()));
+
+    // Announce our initial per-peer no_p2p_forward state to Worker & room
+    if let Ok(json) = serde_json::to_string(&SignalMsg::PeerConfig {
+        virtual_ip: my_virtual_ip.to_string(),
+        no_p2p_forward: opts.no_p2p_forward,
+        from: Some(my_peer_id.clone()),
+    }) {
+        let _ = ws_tx.send(Message::Text(json));
+    }
+
     // Broadcast our current local port forwards to everyone in the room immediately
     broadcast_local_forwards(&opts.app_state, &ws_tx, &my_peer_id, my_virtual_ip, None).await;
     let mut fwd_rx = opts.app_state.forwards_notify.subscribe();
+    let mut ctrl_rx = opts.app_state.control_tx.subscribe();
 
     for p in initial_peers {
         if let Ok(vip) = p.virtual_ip.parse::<Ipv4Addr>() {
@@ -350,6 +403,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                     my_virtual_ip,
                     p.peer_id,
                     vip,
+                    p.no_p2p_forward,
                     peers.clone(),
                     id_to_ip.clone(),
                     neighbor_map.clone(),
@@ -358,8 +412,11 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                     tun.tx_to_os.clone(),
                     cipher.clone(),
                     opts.stun_servers.clone(),
-                    opts.punch_cfg.clone(),
+                    live_punch_cfg.clone(),
                     opts.enable_relay,
+                    local_no_fwd.clone(),
+                    room_no_fwd_all.clone(),
+                    max_hops_atomic.clone(),
                     opts.app_state.clone(),
                 )
                 .await;
@@ -367,12 +424,13 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
         }
     }
 
-    // Task A: Outbound OS TUN -> E2EE Direct UDP, or 2-Hop P2P Mesh via neighbor B (A->B->C), or WSS Relay
+    // Task A: Outbound OS TUN -> E2EE Direct UDP, or Multi-Hop P2P Mesh via neighbor B (A->B->C), or WSS Relay
     let peers_out = peers.clone();
     let neighbors_out = neighbor_map.clone();
     let ws_tx_out = ws_tx.clone();
     let cipher_out = cipher.clone();
     let enable_relay = opts.enable_relay;
+    let max_hops_out = max_hops_atomic.clone();
     let mut rx_from_os = tun
         .take_rx()
         .ok_or_else(|| anyhow!("TUN receiver already taken"))?;
@@ -397,13 +455,14 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                 if matches!(state.route, PeerRoute::DirectUdp { .. }) {
                     send_ip_packet(state, &ip_pkt, &cipher_out, &ws_tx_out, enable_relay).await;
                 } else {
-                    // Up to 5-hop latency+bandwidth balanced P2P Mesh forwarding (with 1-byte Hop-TTL)
+                    // Up to max_hops latency+bandwidth balanced P2P Mesh forwarding (with 1-byte Hop-TTL)
+                    let cur_max_hops = max_hops_out.load(AtomicOrdering::Relaxed).clamp(1, MAX_MESH_HOPS);
                     let nb_guard = neighbors_out.read().await;
                     if let Some((via_ip, _hops)) =
-                        compute_mesh_route(my_virtual_ip, &guard, &nb_guard, dst_ip, MAX_MESH_HOPS)
+                        compute_mesh_route(my_virtual_ip, &guard, &nb_guard, dst_ip, cur_max_hops)
                     {
                         if let Some(via_state) = guard.get(&via_ip) {
-                            send_mesh_ip_packet(via_state, MAX_MESH_HOPS, &ip_pkt, &cipher_out)
+                            send_mesh_ip_packet(via_state, cur_max_hops, &ip_pkt, &cipher_out)
                                 .await;
                             continue;
                         }
@@ -446,6 +505,9 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
     let my_peer_id_status = my_peer_id.clone();
     let app_state_sync = opts.app_state.clone();
     let cipher_ping = cipher.clone();
+    let local_no_fwd_status = local_no_fwd.clone();
+    let room_no_fwd_status = room_no_fwd_all.clone();
+    let max_hops_status = max_hops_atomic.clone();
     let status_handle = tokio::spawn(async move {
         let mut ping_tick = interval(Duration::from_secs(5));
         let mut tick_count = 0u64;
@@ -458,12 +520,15 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                 let _ = ws_tx_status.send(Message::Text(json));
             }
 
-            // 2. Broadcast our current DIRECT neighbors so other peers can route 2-hop (A->B->C)
+            // 2. Broadcast our current DIRECT neighbors so other peers can route multi-hop (empty if no_p2p_forward)
+            let eff_no_fwd = is_no_p2p_forward(&local_no_fwd_status, &room_no_fwd_status);
+            let cur_max_hops = max_hops_status.load(AtomicOrdering::Relaxed).clamp(1, MAX_MESH_HOPS);
             broadcast_direct_neighbors(
                 &peers_status,
                 &ws_tx_status,
                 &my_peer_id_status,
                 my_virtual_ip,
+                eff_no_fwd,
                 None,
             )
             .await;
@@ -524,7 +589,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                             &guard,
                             &nb_guard,
                             vip,
-                            MAX_MESH_HOPS,
+                            cur_max_hops,
                         ) {
                             hop_pings.push((vip, via_ip));
                         }
@@ -538,7 +603,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                         {
                             // 17-byte MeshPing: [ttl(1B), src_vip(4B), dst_vip(4B), ts_us(8B)]
                             let mut payload = [0u8; 17];
-                            payload[0] = MAX_MESH_HOPS;
+                            payload[0] = cur_max_hops;
                             payload[1..5].copy_from_slice(&my_virtual_ip.octets());
                             payload[5..9].copy_from_slice(&dst_vip.octets());
                             payload[9..17].copy_from_slice(&ts_bytes);
@@ -557,7 +622,14 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                 }
             }
 
-            sync_peers_to_app_state(my_virtual_ip, &peers_status, &neighbors_status, &app_state_sync).await;
+            sync_peers_to_app_state(
+                my_virtual_ip,
+                &peers_status,
+                &neighbors_status,
+                cur_max_hops,
+                &app_state_sync,
+            )
+            .await;
 
             if tick_count % 3 == 0 {
                 let guard = peers_status.read().await;
@@ -620,12 +692,42 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                     broadcast_local_forwards(&opts.app_state, &ws_tx, &my_peer_id, my_virtual_ip, None).await;
                     continue;
                 }
+                Ok(cmd) = ctrl_rx.recv() => {
+                    handle_control_cmd(
+                        cmd,
+                        &my_peer_id,
+                        my_virtual_ip,
+                        &peers,
+                        &ws_tx,
+                        &local_no_fwd,
+                        &room_no_fwd_all,
+                        &live_punch_cfg,
+                        &opts.app_state,
+                    )
+                    .await;
+                    continue;
+                }
                 msg = text_rx.recv() => msg,
             }
         } else {
             tokio::select! {
                 _ = fwd_rx.recv() => {
                     broadcast_local_forwards(&opts.app_state, &ws_tx, &my_peer_id, my_virtual_ip, None).await;
+                    continue;
+                }
+                Ok(cmd) = ctrl_rx.recv() => {
+                    handle_control_cmd(
+                        cmd,
+                        &my_peer_id,
+                        my_virtual_ip,
+                        &peers,
+                        &ws_tx,
+                        &local_no_fwd,
+                        &room_no_fwd_all,
+                        &live_punch_cfg,
+                        &opts.app_state,
+                    )
+                    .await;
                     continue;
                 }
                 msg = text_rx.recv() => msg,
@@ -666,6 +768,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                             my_virtual_ip,
                             peer_id,
                             vip,
+                            false,
                             peers.clone(),
                             id_to_ip.clone(),
                             neighbor_map.clone(),
@@ -674,8 +777,11 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                             tun.tx_to_os.clone(),
                             cipher.clone(),
                             opts.stun_servers.clone(),
-                            opts.punch_cfg.clone(),
+                            live_punch_cfg.clone(),
                             opts.enable_relay,
+                            local_no_fwd.clone(),
+                            room_no_fwd_all.clone(),
+                            max_hops_atomic.clone(),
                             opts.app_state.clone(),
                         )
                         .await;
@@ -684,10 +790,18 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                             &ws_tx,
                             &my_peer_id,
                             my_virtual_ip,
+                            is_no_p2p_forward(&local_no_fwd, &room_no_fwd_all),
                             None,
                         )
                         .await;
-                        sync_peers_to_app_state(my_virtual_ip, &peers, &neighbor_map, &opts.app_state).await;
+                        sync_peers_to_app_state(
+                            my_virtual_ip,
+                            &peers,
+                            &neighbor_map,
+                            max_hops_atomic.load(AtomicOrdering::Relaxed),
+                            &opts.app_state,
+                        )
+                        .await;
                     }
                 }
             }
@@ -700,7 +814,14 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                     peers.write().await.remove(&vip);
                     neighbor_map.write().await.remove(&vip);
                     info!("Peer '{}' ({}) left the Mesh room (punch task aborted)", peer_id, vip);
-                    sync_peers_to_app_state(my_virtual_ip, &peers, &neighbor_map, &opts.app_state).await;
+                    sync_peers_to_app_state(
+                        my_virtual_ip,
+                        &peers,
+                        &neighbor_map,
+                        max_hops_atomic.load(AtomicOrdering::Relaxed),
+                        &opts.app_state,
+                    )
+                    .await;
                 }
             }
             SignalMsg::PeersSync {
@@ -746,6 +867,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                                 my_virtual_ip,
                                 p.peer_id,
                                 vip,
+                                p.no_p2p_forward,
                                 peers.clone(),
                                 id_to_ip.clone(),
                                 neighbor_map.clone(),
@@ -754,18 +876,119 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                                 tun.tx_to_os.clone(),
                                 cipher.clone(),
                                 opts.stun_servers.clone(),
-                                opts.punch_cfg.clone(),
+                                live_punch_cfg.clone(),
                                 opts.enable_relay,
+                                local_no_fwd.clone(),
+                                room_no_fwd_all.clone(),
+                                max_hops_atomic.clone(),
                                 opts.app_state.clone(),
                             )
                             .await;
                             changed = true;
+                        } else if let Some(st) = peers.write().await.get_mut(&vip) {
+                            if st.no_p2p_forward != p.no_p2p_forward {
+                                st.no_p2p_forward = p.no_p2p_forward;
+                                if p.no_p2p_forward {
+                                    neighbor_map.write().await.remove(&vip);
+                                }
+                                changed = true;
+                            }
                         }
                     }
                 }
                 if changed {
-                    sync_peers_to_app_state(my_virtual_ip, &peers, &neighbor_map, &opts.app_state).await;
+                    sync_peers_to_app_state(
+                        my_virtual_ip,
+                        &peers,
+                        &neighbor_map,
+                        max_hops_atomic.load(AtomicOrdering::Relaxed),
+                        &opts.app_state,
+                    )
+                    .await;
                 }
+            }
+            SignalMsg::PeerConfig {
+                virtual_ip,
+                no_p2p_forward,
+                from,
+            } => {
+                if from.as_deref() != Some(my_peer_id.as_str()) {
+                    if let Ok(vip) = virtual_ip.parse::<Ipv4Addr>() {
+                        if let Some(st) = peers.write().await.get_mut(&vip) {
+                            st.no_p2p_forward = no_p2p_forward;
+                        }
+                        if no_p2p_forward {
+                            neighbor_map.write().await.remove(&vip);
+                        }
+                        info!(
+                            "[Mesh 配置同步] 成员 {} {} P2P 互助转发",
+                            vip,
+                            if no_p2p_forward { "已禁止从其节点进行" } else { "已允许" }
+                        );
+                        sync_peers_to_app_state(
+                            my_virtual_ip,
+                            &peers,
+                            &neighbor_map,
+                            max_hops_atomic.load(AtomicOrdering::Relaxed),
+                            &opts.app_state,
+                        )
+                        .await;
+                    }
+                }
+            }
+            SignalMsg::RoomConfig {
+                no_p2p_forward_all,
+                max_mesh_hops,
+                preset,
+                updated_by,
+            } => {
+                let clamped_hops = max_mesh_hops.clamp(1, MAX_MESH_HOPS);
+                room_no_fwd_all.store(no_p2p_forward_all, AtomicOrdering::Relaxed);
+                max_hops_atomic.store(clamped_hops, AtomicOrdering::Relaxed);
+                if !preset.is_empty() {
+                    let mut cfg = live_punch_cfg.write().await;
+                    apply_preset_to_punch_cfg(&mut cfg, &preset);
+                    drop(cfg);
+                    opts.app_state.update_saved_preset(&preset).await;
+                }
+                if no_p2p_forward_all {
+                    neighbor_map.write().await.clear();
+                }
+                let eff_no_fwd = is_no_p2p_forward(&local_no_fwd, &room_no_fwd_all);
+                {
+                    let mut st = opts.app_state.status.write().await;
+                    st.no_p2p_forward = eff_no_fwd;
+                    st.room_config = Some(RoomConfigSnapshot {
+                        no_p2p_forward_all,
+                        max_mesh_hops: clamped_hops,
+                        preset: preset.clone(),
+                        updated_by: updated_by.clone().unwrap_or_default(),
+                    });
+                }
+                info!(
+                    "[Mesh 房间配置下发] 已立即应用 Worker 全员配置 (下发者={}): 全员禁止P2P转发={}, 最大接力跳数={}, 打洞档位={}",
+                    updated_by.as_deref().unwrap_or("room"),
+                    no_p2p_forward_all,
+                    clamped_hops,
+                    if preset.is_empty() { "保持本机" } else { preset.as_str() }
+                );
+                broadcast_direct_neighbors(
+                    &peers,
+                    &ws_tx,
+                    &my_peer_id,
+                    my_virtual_ip,
+                    eff_no_fwd,
+                    None,
+                )
+                .await;
+                sync_peers_to_app_state(
+                    my_virtual_ip,
+                    &peers,
+                    &neighbor_map,
+                    clamped_hops,
+                    &opts.app_state,
+                )
+                .await;
             }
             SignalMsg::DirectNeighbors {
                 virtual_ip,
@@ -889,9 +1112,13 @@ async fn broadcast_direct_neighbors(
     ws_tx: &mpsc::UnboundedSender<Message>,
     my_peer_id: &str,
     my_virtual_ip: Ipv4Addr,
+    no_p2p_forward: bool,
     to: Option<String>,
 ) {
-    let (direct_ips, links): (Vec<String>, Vec<NeighborLink>) = {
+    let (direct_ips, links): (Vec<String>, Vec<NeighborLink>) = if no_p2p_forward {
+        // Do not advertise any transit links so other peers never route multi-hop traffic through us
+        (Vec::new(), Vec::new())
+    } else {
         let guard = peers.read().await;
         let mut ips = Vec::new();
         let mut ls = Vec::new();
@@ -938,6 +1165,7 @@ async fn sync_peers_to_app_state(
     my_virtual_ip: Ipv4Addr,
     peers: &PeerTable,
     neighbor_map: &NeighborMap,
+    max_hops: u8,
     app_state: &Arc<AppState>,
 ) {
     let guard = peers.read().await;
@@ -957,7 +1185,7 @@ async fn sync_peers_to_app_state(
                         &guard,
                         &nb_guard,
                         p.virtual_ip,
-                        MAX_MESH_HOPS,
+                        max_hops.clamp(1, MAX_MESH_HOPS),
                     ) {
                         (
                             "HOP".to_string(),
@@ -1000,6 +1228,7 @@ async fn sync_peers_to_app_state(
                 ping_sent: p.ping_sent,
                 ping_recv: p.ping_recv,
                 loss_pct,
+                no_p2p_forward: p.no_p2p_forward,
             }
         })
         .collect();
@@ -1058,11 +1287,94 @@ async fn send_mesh_ip_packet(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn handle_control_cmd(
+    cmd: ControlCmd,
+    my_peer_id: &str,
+    my_virtual_ip: Ipv4Addr,
+    peers: &PeerTable,
+    ws_tx: &mpsc::UnboundedSender<Message>,
+    local_no_fwd: &Arc<AtomicBool>,
+    room_no_fwd_all: &Arc<AtomicBool>,
+    live_punch_cfg: &Arc<RwLock<PunchConfig>>,
+    app_state: &Arc<AppState>,
+) {
+    match cmd {
+        ControlCmd::SetLocalNoForward(val) => {
+            local_no_fwd.store(val, AtomicOrdering::Relaxed);
+            let eff = is_no_p2p_forward(local_no_fwd, room_no_fwd_all);
+            app_state.status.write().await.no_p2p_forward = eff;
+            if let Ok(json) = serde_json::to_string(&SignalMsg::PeerConfig {
+                virtual_ip: my_virtual_ip.to_string(),
+                no_p2p_forward: val,
+                from: Some(my_peer_id.to_string()),
+            }) {
+                let _ = ws_tx.send(Message::Text(json));
+            }
+            broadcast_direct_neighbors(peers, ws_tx, my_peer_id, my_virtual_ip, eff, None).await;
+            info!(
+                "[Mesh 热更新] 本机 P2P 转发已立即切换为: {}",
+                if eff { "禁止(不替他人接力)" } else { "允许" }
+            );
+        }
+        ControlCmd::SetLiveConfig {
+            preset,
+            disable_ipv6,
+            disable_upnp,
+            no_p2p_forward,
+        } => {
+            {
+                let mut cfg = live_punch_cfg.write().await;
+                apply_preset_to_punch_cfg(&mut cfg, &preset);
+                cfg.disable_ipv6 = disable_ipv6;
+                cfg.disable_upnp = disable_upnp;
+            }
+            let prev_local = local_no_fwd.swap(no_p2p_forward, AtomicOrdering::Relaxed);
+            let eff = is_no_p2p_forward(local_no_fwd, room_no_fwd_all);
+            app_state.status.write().await.no_p2p_forward = eff;
+            if prev_local != no_p2p_forward {
+                if let Ok(json) = serde_json::to_string(&SignalMsg::PeerConfig {
+                    virtual_ip: my_virtual_ip.to_string(),
+                    no_p2p_forward,
+                    from: Some(my_peer_id.to_string()),
+                }) {
+                    let _ = ws_tx.send(Message::Text(json));
+                }
+                broadcast_direct_neighbors(peers, ws_tx, my_peer_id, my_virtual_ip, eff, None)
+                    .await;
+            }
+            info!(
+                "[Mesh 热更新] 已立即应用配置: 档位={}, IPv6={}, UPnP={}, 禁止P2P转发={}",
+                preset, !disable_ipv6, !disable_upnp, eff
+            );
+        }
+        ControlCmd::PushRoomConfig {
+            no_p2p_forward_all,
+            max_mesh_hops,
+            preset,
+        } => {
+            if let Ok(json) = serde_json::to_string(&SignalMsg::RoomConfig {
+                no_p2p_forward_all,
+                max_mesh_hops: max_mesh_hops.clamp(1, MAX_MESH_HOPS),
+                preset: preset.clone(),
+                updated_by: Some(my_peer_id.to_string()),
+            }) {
+                let _ = ws_tx.send(Message::Text(json));
+                info!(
+                    "[Mesh 房间配置下发] 已向 Cloudflare Worker 推送全员配置: 全员禁止P2P转发={}, 最大跳数={}, 档位={}",
+                    no_p2p_forward_all, max_mesh_hops, preset
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn register_and_punch_peer(
     my_peer_id: String,
     my_virtual_ip: Ipv4Addr,
     remote_peer_id: String,
     remote_vip: Ipv4Addr,
+    remote_no_p2p_forward: bool,
     peers: PeerTable,
     id_to_ip: PeerIdIndex,
     neighbor_map: NeighborMap,
@@ -1071,8 +1383,11 @@ async fn register_and_punch_peer(
     tx_to_os: mpsc::UnboundedSender<Vec<u8>>,
     cipher: E2eeCipher,
     stun_servers: Vec<String>,
-    punch_cfg: PunchConfig,
+    live_punch_cfg: Arc<RwLock<PunchConfig>>,
     enable_relay: bool,
+    local_no_fwd: Arc<AtomicBool>,
+    room_no_fwd_all: Arc<AtomicBool>,
+    max_hops_atomic: Arc<AtomicU8>,
     app_state: Arc<AppState>,
 ) {
     if id_to_ip.read().await.contains_key(&remote_peer_id) {
@@ -1103,16 +1418,16 @@ async fn register_and_punch_peer(
                 ping_recv: 0,
                 bytes_window: Arc::new(AtomicU64::new(0)),
                 load_kbps: 0,
+                no_p2p_forward: remote_no_p2p_forward,
                 sig_tx,
             },
         );
     }
 
+    let init_preset_label = preset_cn_label(&*live_punch_cfg.read().await);
     info!(
         "[Mesh] 新节点上线: {} (peer={}) -> 开始{}模式 NAT4 打洞...",
-        remote_vip,
-        remote_peer_id,
-        preset_cn_label(&punch_cfg)
+        remote_vip, remote_peer_id, init_preset_label
     );
 
     let remote_peer_id_key = remote_peer_id.clone();
@@ -1124,21 +1439,31 @@ async fn register_and_punch_peer(
 
         loop {
             attempt += 1;
+            let punch_cfg = live_punch_cfg.read().await.clone();
             // Exit cleanly if peer left the room
             if !peers.read().await.contains_key(&remote_vip) {
                 return;
             }
             if attempt > 1 {
                 info!(
-                    "[Mesh {}] 第 {} 轮自动重新打洞启动 (刷新 NAT 端口并与对端同步)...",
-                    remote_vip, attempt
+                    "[Mesh {}] 第 {} 轮自动重新打洞启动 (当前档位: {}，刷新 NAT 端口并与对端同步)...",
+                    remote_vip,
+                    attempt,
+                    preset_cn_label(&punch_cfg)
                 );
                 if let Some(st) = peers.write().await.get_mut(&remote_vip) {
                     if !enable_relay {
                         st.route = PeerRoute::Punching;
                     }
                 }
-                sync_peers_to_app_state(my_virtual_ip, &peers, &neighbor_map, &app_state).await;
+                sync_peers_to_app_state(
+                    my_virtual_ip,
+                    &peers,
+                    &neighbor_map,
+                    max_hops_atomic.load(AtomicOrdering::Relaxed),
+                    &app_state,
+                )
+                .await;
             }
 
             // Drain any stale signaling messages from a previous attempt
@@ -1211,7 +1536,14 @@ async fn register_and_punch_peer(
                     peers.write().await.remove(&remote_vip);
                     neighbor_map.write().await.remove(&remote_vip);
                     peer_tasks_for_cleanup.lock().await.remove(&remote_peer_id);
-                    sync_peers_to_app_state(my_virtual_ip, &peers, &neighbor_map, &app_state).await;
+                    sync_peers_to_app_state(
+                        my_virtual_ip,
+                        &peers,
+                        &neighbor_map,
+                        max_hops_atomic.load(AtomicOrdering::Relaxed),
+                        &app_state,
+                    )
+                    .await;
                     return;
                 }
             };
@@ -1277,7 +1609,14 @@ async fn register_and_punch_peer(
                     peers.write().await.remove(&remote_vip);
                     neighbor_map.write().await.remove(&remote_vip);
                     peer_tasks_for_cleanup.lock().await.remove(&remote_peer_id);
-                    sync_peers_to_app_state(my_virtual_ip, &peers, &neighbor_map, &app_state).await;
+                    sync_peers_to_app_state(
+                        my_virtual_ip,
+                        &peers,
+                        &neighbor_map,
+                        max_hops_atomic.load(AtomicOrdering::Relaxed),
+                        &app_state,
+                    )
+                    .await;
                     return;
                 }
             }
@@ -1336,12 +1675,20 @@ async fn register_and_punch_peer(
                             return;
                         }
                     }
-                    sync_peers_to_app_state(my_virtual_ip, &peers, &neighbor_map, &app_state).await;
+                    sync_peers_to_app_state(
+                        my_virtual_ip,
+                        &peers,
+                        &neighbor_map,
+                        max_hops_atomic.load(AtomicOrdering::Relaxed),
+                        &app_state,
+                    )
+                    .await;
                     broadcast_direct_neighbors(
                         &peers,
                         &ws_tx,
                         &my_peer_id,
                         my_virtual_ip,
+                        is_no_p2p_forward(&local_no_fwd, &room_no_fwd_all),
                         None,
                     )
                     .await;
@@ -1385,7 +1732,10 @@ async fn register_and_punch_peer(
                                                         && dst_ip.octets()[0] <= 239);
                                                 if dst_ip == my_virtual_ip || is_bcast {
                                                     let _ = tx_to_os.send(payload);
-                                                } else {
+                                                } else if !is_no_p2p_forward(
+                                                    &local_no_fwd,
+                                                    &room_no_fwd_all,
+                                                ) {
                                                     // Backwards-compatible 2-hop forward if old peer sent raw IpPacket
                                                     let guard = peers.read().await;
                                                     if let Some(dst_st) = guard.get(&dst_ip) {
@@ -1431,7 +1781,10 @@ async fn register_and_punch_peer(
                                                 );
                                                 if dst_ip == my_virtual_ip {
                                                     let _ = tx_to_os.send(ip_slice.to_vec());
-                                                } else if ttl > 1 {
+                                                } else if !is_no_p2p_forward(
+                                                    &local_no_fwd,
+                                                    &room_no_fwd_all,
+                                                ) && ttl > 1 {
                                                     // Multi-hop forward (up to 5 hops) via Dijkstra best next hop
                                                     let guard = peers.read().await;
                                                     let nb_guard = neighbor_map.read().await;
@@ -1491,7 +1844,10 @@ async fn register_and_punch_peer(
                                                     );
                                                     let _ =
                                                         direct_sock.send_to(&pong, direct_addr).await;
-                                                } else if ttl > 1 {
+                                                } else if !is_no_p2p_forward(
+                                                    &local_no_fwd,
+                                                    &room_no_fwd_all,
+                                                ) && ttl > 1 {
                                                     let mut fwd_pl = payload;
                                                     fwd_pl[0] = ttl - 1;
                                                     let guard = peers.read().await;
@@ -1559,7 +1915,10 @@ async fn register_and_punch_peer(
                                                         st.rtt_ms = Some(rtt);
                                                         st.ping_recv += 1;
                                                     }
-                                                } else if ttl > 1 {
+                                                } else if !is_no_p2p_forward(
+                                                    &local_no_fwd,
+                                                    &room_no_fwd_all,
+                                                ) && ttl > 1 {
                                                     let mut fwd_pl = payload;
                                                     fwd_pl[0] = ttl - 1;
                                                     let guard = peers.read().await;
@@ -1709,7 +2068,14 @@ async fn register_and_punch_peer(
                                 attempt, backoff
                             ));
                         }
-                        sync_peers_to_app_state(my_virtual_ip, &peers, &neighbor_map, &app_state).await;
+                        sync_peers_to_app_state(
+                            my_virtual_ip,
+                            &peers,
+                            &neighbor_map,
+                            max_hops_atomic.load(AtomicOrdering::Relaxed),
+                            &app_state,
+                        )
+                        .await;
                     }
                     // Wait for backoff or wake immediately when peer initiates a new round
                     let _ = timeout(Duration::from_secs(backoff), sig_rx.recv()).await;

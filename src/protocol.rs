@@ -71,6 +71,8 @@ pub struct PeerSummary {
     pub role: String,
     #[serde(default)]
     pub virtual_ip: String,
+    #[serde(default)]
+    pub no_p2p_forward: bool,
 }
 
 /// Port-forwarding rule shared across all peers in the same Mesh room.
@@ -176,6 +178,30 @@ pub enum SignalMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
+    /// Per-peer config update (e.g. disallow P2P transit forwarding through this node), relayed by Worker to room.
+    PeerConfig {
+        #[serde(default)]
+        virtual_ip: String,
+        #[serde(default)]
+        no_p2p_forward: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// Room-wide configuration persisted in Cloudflare Worker DO and pushed to every peer in the room.
+    RoomConfig {
+        #[serde(default)]
+        no_p2p_forward_all: bool,
+        #[serde(default = "default_room_max_hops")]
+        max_mesh_hops: u8,
+        #[serde(default)]
+        preset: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        updated_by: Option<String>,
+    },
+}
+
+fn default_room_max_hops() -> u8 {
+    5
 }
 
 /// Wire frame types carried over UDP (and over WSS binary relay).

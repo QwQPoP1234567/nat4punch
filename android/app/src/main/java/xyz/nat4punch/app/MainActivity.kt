@@ -5,14 +5,17 @@ import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -111,6 +114,7 @@ class MainActivity : Activity() {
             settings.loadWithOverviewMode = true
             settings.builtInZoomControls = false
             settings.displayZoomControls = false
+            addJavascriptInterface(AndroidUpdaterBridge(), "AndroidUpdater")
             webViewClient = WebViewClient()
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -176,5 +180,33 @@ class MainActivity : Activity() {
         statusLabel.text = "Android VPN 已就绪"
         (statusDot.background as? GradientDrawable)?.setColor(Color.parseColor("#4ADE80"))
         btnAuth.text = "重新授权"
+    }
+
+    inner class AndroidUpdaterBridge {
+        @JavascriptInterface
+        fun installApk() {
+            runOnUiThread {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                        !packageManager.canRequestPackageInstalls()
+                    ) {
+                        val settingsIntent = Intent(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:$packageName")
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(settingsIntent)
+                        return@runOnUiThread
+                    }
+                    val apkUri = Uri.parse("content://xyz.nat4punch.app.apkprovider/update.apk")
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(apkUri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(intent)
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 }

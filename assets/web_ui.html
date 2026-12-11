@@ -360,6 +360,20 @@
       color: var(--accent);
       min-height: 1.2rem;
     }
+    .update-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      padding: 0.75rem 1rem;
+      border-radius: 10px;
+      border: 1px solid var(--accent);
+      background: color-mix(in srgb, var(--accent) 12%, var(--card));
+    }
+    .update-banner.show { display: flex; }
+    .update-banner-text { font-size: 0.88rem; font-weight: 600; }
+    .update-banner-sub { font-size: 0.78rem; color: var(--muted); margin-top: 0.15rem; }
   </style>
 </head>
 <body>
@@ -367,11 +381,25 @@
     <h1>
       nat4punch 控制台
       <span id="run-badge" class="pill">未连接</span>
+      <span id="ver-badge" class="pill">v-</span>
     </h1>
-    <div id="log-file-badge" class="pill">日志文件: -</div>
+    <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap">
+      <button class="sm" id="btn-check-update" onclick="checkUpdate(true)">检查更新</button>
+      <div id="log-file-badge" class="pill">日志文件: -</div>
+    </div>
   </header>
 
   <main>
+    <div id="update-banner" class="update-banner" role="alert">
+      <div>
+        <div class="update-banner-text" id="update-title">发现新版本</div>
+        <div class="update-banner-sub" id="update-sub">点击右侧按钮即可更新</div>
+      </div>
+      <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap">
+        <button class="primary sm" id="btn-do-update" onclick="triggerUpdate()">立即更新</button>
+        <button class="sm" onclick="document.getElementById('update-banner').classList.remove('show')">稍后</button>
+      </div>
+    </div>
     <section class="stats-grid" aria-label="核心状态指标">
       <div class="stat-card">
         <div class="stat-label">本机虚拟 IP</div>
@@ -410,11 +438,20 @@
           <input id="cfg-ip" type="text" value="" placeholder="例如 10.66.0.10">
         </label>
         <label class="field">
-          NAT4 打洞强度
-          <select id="cfg-preset">
-            <option value="aggressive" selected>激进模式 (512 Socket × 3 波)</option>
-            <option value="extreme">极限狂暴 (1024 Socket × 5 波)</option>
+          NAT4 打洞强度 (选择即刻生效)
+          <select id="cfg-preset" onchange="applyLiveConfig()">
+            <option value="aggressive" selected>激进模式 (512 Socket × 4 波，推荐)</option>
+            <option value="extreme">狂暴模式 (1024 Socket × 6 波，极高命中)</option>
             <option value="mild">温和模式 (256 Socket × 2 波)</option>
+          </select>
+        </label>
+        <label class="field">
+          P2P 最大接力跳数 (下发全员用)
+          <select id="cfg-max-hops">
+            <option value="5" selected>最多 5 跳 (均衡延迟与带宽，推荐)</option>
+            <option value="3">最多 3 跳</option>
+            <option value="2">最多 2 跳</option>
+            <option value="1">1 跳 (仅直连)</option>
           </select>
         </label>
         <label class="field" style="grid-column: 1 / -1;">
@@ -423,15 +460,18 @@
         </label>
       </div>
       <div class="checks">
-        <label><input id="cfg-ipv6" type="checkbox" checked> 启用 IPv6 直连</label>
-        <label><input id="cfg-upnp" type="checkbox" checked> 启用 UPnP / NAT-PMP 自动映射</label>
+        <label><input id="cfg-ipv6" type="checkbox" checked onchange="applyLiveConfig()"> 启用 IPv6 直连</label>
+        <label><input id="cfg-upnp" type="checkbox" checked onchange="applyLiveConfig()"> 启用 UPnP / NAT-PMP 自动映射</label>
         <label><input id="cfg-relay" type="checkbox"> 启用 Worker 中继兜底 (默认关闭，仅直连)</label>
+        <label><input id="cfg-no-p2p-fwd" type="checkbox" onchange="applyLiveConfig()"> 不允许从我这里进行 P2P 转发 (立即生效，不替他人接力)</label>
       </div>
       <div class="actions">
         <button id="btn-start" class="primary" onclick="startVpn()">启动虚拟局域网 (Mesh VPN)</button>
         <button id="btn-stop" class="danger" onclick="stopVpn()">断开停止</button>
         <button id="btn-probe" onclick="runProbe()">检测本机 NAT4 / IPv6</button>
+        <button id="btn-push-room-cfg" onclick="pushRoomConfig()">下发当前配置给房间所有人 (Worker)</button>
       </div>
+      <div id="room-cfg-hint" style="display:none;margin-top:8px;font-size:12px;color:var(--muted);"></div>
     </section>
 
     <section class="card">
@@ -589,6 +629,7 @@
           document.getElementById('cfg-ipv6').checked = !cfg.disable_ipv6;
           document.getElementById('cfg-upnp').checked = !cfg.disable_upnp;
           document.getElementById('cfg-relay').checked = !!cfg.enable_relay;
+          document.getElementById('cfg-no-p2p-fwd').checked = !!cfg.no_p2p_forward;
         }
       } catch (_) {}
     }
@@ -619,11 +660,43 @@
         disable_ipv6: !document.getElementById('cfg-ipv6').checked,
         disable_upnp: !document.getElementById('cfg-upnp').checked,
         enable_relay: document.getElementById('cfg-relay').checked,
+        no_p2p_forward: document.getElementById('cfg-no-p2p-fwd').checked,
       };
       toast('正在启动虚拟网卡并加入房间...');
       const res = await api('/api/vpn/start', 'POST', payload);
       toast(res.ok ? '已下发启动指令，请观察下方实时日志' : ('启动失败: ' + res.error));
       refreshAll();
+    }
+
+    async function applyLiveConfig() {
+      const payload = {
+        preset: document.getElementById('cfg-preset').value,
+        disable_ipv6: !document.getElementById('cfg-ipv6').checked,
+        disable_upnp: !document.getElementById('cfg-upnp').checked,
+        no_p2p_forward: document.getElementById('cfg-no-p2p-fwd').checked,
+      };
+      try {
+        const res = await api('/api/vpn/live-config', 'POST', payload);
+        toast(res.ok ? (res.message || '配置已立即生效') : ('应用失败: ' + res.error));
+        refreshAll();
+      } catch (e) {
+        toast('应用失败: ' + e);
+      }
+    }
+
+    async function pushRoomConfig() {
+      const payload = {
+        no_p2p_forward_all: document.getElementById('cfg-no-p2p-fwd').checked,
+        max_mesh_hops: parseInt(document.getElementById('cfg-max-hops').value, 10) || 5,
+        preset: document.getElementById('cfg-preset').value,
+      };
+      try {
+        const res = await api('/api/room/config', 'POST', payload);
+        toast(res.ok ? (res.message || '已下发给房间所有人') : ('下发失败: ' + res.error));
+        refreshAll();
+      } catch (e) {
+        toast('下发失败: ' + e);
+      }
     }
 
     async function stopVpn() {
@@ -764,7 +837,26 @@
         document.getElementById('st-nat').textContent = cnNatType(st.local_nat_type);
         document.getElementById('st-room').textContent = st.room ? (st.room + ' (' + st.my_peer_id + ')') : '-';
         document.getElementById('st-relay').textContent =
-          (st.e2ee || 'ChaCha20-Poly1305 (E2EE)') + ' · ' + (st.relay_enabled ? '中继已开启' : '纯直连');
+          (st.e2ee || 'ChaCha20-Poly1305 (E2EE)') + ' · ' + (st.relay_enabled ? '中继已开启' : '纯直连') + (st.no_p2p_forward ? ' · 禁止转发' : '');
+
+        const rcfgEl = document.getElementById('room-cfg-hint');
+        if (st.room_config) {
+          const rc = st.room_config;
+          rcfgEl.style.display = 'block';
+          rcfgEl.textContent =
+            'Worker 房间全员配置已生效' + (rc.updated_by ? ' (由 ' + rc.updated_by + ' 下发)' : '') +
+            ': 全员禁止 P2P 转发=' + (rc.no_p2p_forward_all ? '是' : '否') +
+            ' · 最大接力跳数=' + rc.max_mesh_hops +
+            ' · 打洞档位=' + (rc.preset || '默认');
+          if (rc.preset && document.getElementById('cfg-preset').value !== rc.preset && document.activeElement !== document.getElementById('cfg-preset')) {
+            document.getElementById('cfg-preset').value = rc.preset;
+          }
+          if (rc.max_mesh_hops && document.activeElement !== document.getElementById('cfg-max-hops')) {
+            document.getElementById('cfg-max-hops').value = String(rc.max_mesh_hops);
+          }
+        } else {
+          rcfgEl.style.display = 'none';
+        }
 
         const peers = st.peers || [];
         const hasSelf = Boolean(st.running && st.my_virtual_ip);
@@ -778,6 +870,7 @@
               <span class="vip-cell">
                 <span>${esc(st.my_virtual_ip)}</span>
                 <span class="pill self">本机</span>
+                ${st.no_p2p_forward ? '<span class="pill warn">不转发</span>' : ''}
                 <button class="copy-btn" onclick="copyIp('${esc(st.my_virtual_ip)}', this)">复制</button>
               </span>
             </th>
@@ -798,6 +891,7 @@
             <th scope="row">
               <span class="vip-cell">
                 <span>${esc(p.virtual_ip)}</span>
+                ${p.no_p2p_forward ? '<span class="pill warn">不转发</span>' : ''}
                 <button class="copy-btn" onclick="copyIp('${esc(p.virtual_ip)}', this)">复制</button>
               </span>
             </th>
@@ -864,8 +958,84 @@
       } catch (_) {}
     }
 
+    let latestUpdateInfo = null;
+
+    async function checkUpdate(manual) {
+      const btn = document.getElementById('btn-check-update');
+      if (manual && btn) { btn.disabled = true; btn.textContent = '检查中...'; }
+      try {
+        const info = await api('/api/update/check');
+        latestUpdateInfo = info;
+        const vb = document.getElementById('ver-badge');
+        if (vb && info.current_version) vb.textContent = info.current_version;
+        const banner = document.getElementById('update-banner');
+        if (info.has_update) {
+          document.getElementById('update-title').textContent =
+            '发现新版本 ' + info.latest_version + '（当前 ' + info.current_version + '）';
+          const actBtn = document.getElementById('btn-do-update');
+          if (info.action_mode === 'open_download') {
+            document.getElementById('update-sub').textContent = '群晖套件：点击后将直接跳转下载新版 .spk，在套件中心手动安装即可';
+            actBtn.textContent = '下载新版 SPK';
+          } else if (info.action_mode === 'android_install') {
+            document.getElementById('update-sub').textContent = '安卓端：点击后自动下载新版 APK 并拉起系统安装器';
+            actBtn.textContent = '下载并安装 APK';
+          } else {
+            document.getElementById('update-sub').textContent = '点击后自动下载新版程序、替换并重启生效';
+            actBtn.textContent = '一键更新并重启';
+          }
+          banner.classList.add('show');
+        } else if (manual) {
+          showToast('当前已是最新版本 (' + info.current_version + ')');
+        }
+      } catch (e) {
+        if (manual) showToast('检查更新失败: ' + e.message, true);
+      } finally {
+        if (manual && btn) { btn.disabled = false; btn.textContent = '检查更新'; }
+      }
+    }
+
+    async function triggerUpdate() {
+      if (!latestUpdateInfo || !latestUpdateInfo.download_url) return;
+      if (latestUpdateInfo.action_mode === 'open_download') {
+        window.open(latestUpdateInfo.download_url, '_blank', 'noopener,noreferrer');
+        return;
+      }
+      const btn = document.getElementById('btn-do-update');
+      const sub = document.getElementById('update-sub');
+      btn.disabled = true;
+      btn.textContent = '下载更新中...';
+      sub.textContent = '正在从 GitHub 下载 ' + latestUpdateInfo.latest_version + '，请稍候（约 10–60 秒）...';
+      try {
+        const res = await api('/api/update/apply', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ download_url: latestUpdateInfo.download_url })
+        });
+        sub.textContent = res.message || '更新准备就绪';
+        if (res.action_mode === 'android_install') {
+          if (window.AndroidUpdater && typeof window.AndroidUpdater.installApk === 'function') {
+            window.AndroidUpdater.installApk();
+            btn.textContent = '重新拉起安装';
+            btn.disabled = false;
+          } else {
+            window.open(latestUpdateInfo.download_url, '_blank', 'noopener,noreferrer');
+            btn.disabled = false;
+            btn.textContent = '下载新版 APK';
+          }
+        } else {
+          btn.textContent = '正在重启...';
+          setTimeout(() => location.reload(), 4500);
+        }
+      } catch (e) {
+        sub.textContent = '更新失败: ' + e.message;
+        btn.disabled = false;
+        btn.textContent = '重试更新';
+      }
+    }
+
     loadSavedConfig().then(refreshAll);
     setInterval(refreshAll, 2000);
+    setTimeout(() => checkUpdate(false), 1500);
   </script>
 </body>
 </html>

@@ -78,6 +78,9 @@ enum Commands {
         /// Explicitly enable Cloudflare Worker E2EE relay fallback (default: false / disabled).
         #[arg(long, default_value_t = false)]
         enable_relay: bool,
+        /// Disallow other peers from forwarding P2P multi-hop traffic through this node.
+        #[arg(long, default_value_t = false)]
+        no_p2p_forward: bool,
         #[arg(long, default_value_t = 512)]
         birthday_sockets: usize,
         #[arg(long, default_value_t = 3)]
@@ -404,6 +407,7 @@ async fn main() -> Result<()> {
             disable_upnp,
             disable_sym_punch,
             enable_relay,
+            no_p2p_forward,
             birthday_sockets,
             birthday_waves,
             fanout,
@@ -431,6 +435,7 @@ async fn main() -> Result<()> {
                     stage_timeout: Duration::from_secs(4),
                 },
                 enable_relay,
+                no_p2p_forward,
                 app_state,
                 stop_rx: None,
             })
@@ -605,6 +610,7 @@ async fn run_interactive_menu(app_state: Arc<AppState>, web_addr: Option<SocketA
                 let mut disable_upnp = false;
                 let mut disable_sym_punch = false;
                 let mut enable_relay = false; // Default OFF
+                let mut no_p2p_forward = false;
                 let mut low_ttl = 0u32;
 
                 match preset.as_str() {
@@ -634,6 +640,7 @@ async fn run_interactive_menu(app_state: Arc<AppState>, web_addr: Option<SocketA
                         disable_upnp = !prompt_yes_no("   启用 UPnP / NAT-PMP 自动映射?", true);
                         disable_sym_punch = !prompt_yes_no("   启用对称 NAT4 激进打洞?", true);
                         enable_relay = prompt_yes_no("   启用 Cloudflare Worker E2EE 中继兜底?", false);
+                        no_p2p_forward = prompt_yes_no("   不允许从我这里进行 P2P 转发 (不替他人接力)?", false);
                     }
                     _ => {}
                 }
@@ -642,6 +649,7 @@ async fn run_interactive_menu(app_state: Arc<AppState>, web_addr: Option<SocketA
                 println!("  房间号    : {} | 密码: {}", room, if password.is_empty() { "<空>" } else { "***" });
                 println!("  加密算法  : ChaCha20-Poly1305 (全链路端到端加密)");
                 println!("  中继模式  : {}", if enable_relay { "已开启 (E2EE 中继)" } else { "已关闭 (纯直连)" });
+                println!("  P2P 转发  : {}", if no_p2p_forward { "已禁止 (不替他人接力)" } else { "允许 (最多 5 跳)" });
                 println!("  Web 监控  : {}", web_url);
                 println!("=====================================================");
                 pause_enter("按回车键启动虚拟网卡并加入局域网...");
@@ -666,6 +674,7 @@ async fn run_interactive_menu(app_state: Arc<AppState>, web_addr: Option<SocketA
                         stage_timeout: Duration::from_secs(4),
                     },
                     enable_relay,
+                    no_p2p_forward,
                     app_state: app_state.clone(),
                     stop_rx: None,
                 })

@@ -8,6 +8,15 @@ interface PeerAttachment {
   virtualIp: string;
   joinedAt: number;
   lastSeen: number;
+  noP2pForward?: boolean;
+}
+
+interface RoomConfig {
+  no_p2p_forward_all: boolean;
+  max_mesh_hops: number;
+  preset: string;
+  updated_by: string;
+  updated_at: number;
 }
 
 const MAX_PEERS_PER_ROOM = 64;
@@ -89,8 +98,10 @@ export class PunchRoom implements DurableObject {
     this.state = state;
   }
 
-  private buildRoster(sockets: WebSocket[]): Array<{ peer_id: string; role: string; virtual_ip: string }> {
-    const list: Array<{ peer_id: string; role: string; virtual_ip: string }> = [];
+  private buildRoster(
+    sockets: WebSocket[]
+  ): Array<{ peer_id: string; role: string; virtual_ip: string; no_p2p_forward: boolean }> {
+    const list: Array<{ peer_id: string; role: string; virtual_ip: string; no_p2p_forward: boolean }> = [];
     for (const ws of sockets) {
       const att = ws.deserializeAttachment() as PeerAttachment | null;
       if (att) {
@@ -98,6 +109,7 @@ export class PunchRoom implements DurableObject {
           peer_id: att.peerId,
           role: att.role,
           virtual_ip: att.virtualIp,
+          no_p2p_forward: Boolean(att.noP2pForward),
         });
       }
     }
@@ -271,9 +283,10 @@ export class PunchRoom implements DurableObject {
       virtualIp,
       joinedAt: now,
       lastSeen: now,
+      noP2pForward: false,
     };
 
-    const existingPeers: Array<{ peer_id: string; role: string; virtual_ip: string }> = [];
+    const existingPeers: Array<{ peer_id: string; role: string; virtual_ip: string; no_p2p_forward: boolean }> = [];
     for (const ws of existingSockets) {
       const att = ws.deserializeAttachment() as PeerAttachment | null;
       if (att) {
@@ -281,6 +294,7 @@ export class PunchRoom implements DurableObject {
           peer_id: att.peerId,
           role: att.role,
           virtual_ip: att.virtualIp,
+          no_p2p_forward: Boolean(att.noP2pForward),
         });
       }
     }
@@ -328,6 +342,24 @@ export class PunchRoom implements DurableObject {
         } catch {
           // Ignore
         }
+      }
+    }
+
+    // Push persisted room-wide configuration (if any) immediately to the newly joined peer
+    const savedRoomCfg = await this.state.storage.get<RoomConfig>("room_config");
+    if (savedRoomCfg) {
+      try {
+        server.send(
+          JSON.stringify({
+            type: "room_config",
+            no_p2p_forward_all: Boolean(savedRoomCfg.no_p2p_forward_all),
+            max_mesh_hops: savedRoomCfg.max_mesh_hops ?? 5,
+            preset: savedRoomCfg.preset ?? "",
+            updated_by: savedRoomCfg.updated_by ?? "",
+          })
+        );
+      } catch {
+        // Ignore
       }
     }
 
@@ -384,6 +416,59 @@ export class PunchRoom implements DurableObject {
               );
             } catch {
               try { ws.close(1011, "stale"); } catch {}
+            }
+            return;
+          }
+          if (parsed.type === "peer_config" && sender) {
+            sender.noP2pForward = Boolean(parsed.no_p2p_forward);
+            ws.serializeAttachment(sender);
+            if (sender.noP2pForward) {
+              this.neighborCache.delete(sender.peerId);
+            }
+            const cfgBroadcast = JSON.stringify({
+              type: "peer_config",
+              virtual_ip: sender.virtualIp,
+              no_p2p_forward: sender.noP2pForward,
+              from: sender.peerId,
+            });
+            for (const peer of sockets) {
+              if (peer === ws) continue;
+              try {
+                peer.send(cfgBroadcast);
+              } catch {
+                try { peer.close(1011, "stale"); } catch {}
+              }
+            }
+            this.broadcastRoster(sockets);
+            return;
+          }
+          if (parsed.type === "room_config") {
+            const rawHops = Number(parsed.max_mesh_hops ?? 5);
+            const hops = Number.isFinite(rawHops) ? Math.max(1, Math.min(5, Math.round(rawHops))) : 5;
+            const roomCfg: RoomConfig = {
+              no_p2p_forward_all: Boolean(parsed.no_p2p_forward_all),
+              max_mesh_hops: hops,
+              preset: typeof parsed.preset === "string" ? parsed.preset.slice(0, 32) : "",
+              updated_by: sender?.peerId ?? "",
+              updated_at: Date.now(),
+            };
+            await this.state.storage.put("room_config", roomCfg);
+            if (roomCfg.no_p2p_forward_all) {
+              this.neighborCache.clear();
+            }
+            const pushMsg = JSON.stringify({
+              type: "room_config",
+              no_p2p_forward_all: roomCfg.no_p2p_forward_all,
+              max_mesh_hops: roomCfg.max_mesh_hops,
+              preset: roomCfg.preset,
+              updated_by: roomCfg.updated_by,
+            });
+            for (const peer of sockets) {
+              try {
+                peer.send(pushMsg);
+              } catch {
+                try { peer.close(1011, "stale"); } catch {}
+              }
             }
             return;
           }
