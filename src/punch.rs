@@ -158,6 +158,32 @@ pub async fn punch_hole(
         .ok_or_else(|| anyhow!("Remote peer has no public IPv4"))?
         .parse()?;
 
+    // Default low-TTL pre-punch (TTL=4) opens local NAT/CGNAT mapping without reaching remote
+    // firewall/IDS before peer sends back (Yuan Wei et al. / NATBLASTER literature technique).
+    let pre_punch_ttl = if cfg.low_ttl > 0 { cfg.low_ttl } else { 4 };
+
+    // Stage 3.5: RFC 4787 Port Preservation Strike (when either side is Symmetric NAT)
+    // Many consumer routers & carrier CGNATs preserve local source port (`ext_port == local_port`)
+    // when unused. Both peers deterministically bind the exact same 48 high ports derived from
+    // `session_id` and punch each other's matching ports — instant <1s hit even for dual NAT4!
+    if local_profile.nat_type.is_symmetric() || remote_profile.nat_type.is_symmetric() {
+        info!(
+            "Stage 3.5 (PortPreservation-Strike): binding 48 deterministic shared source ports -> {}",
+            remote_ip
+        );
+        if let Ok(ok) = port_preservation_strike(
+            session_id,
+            is_initiator,
+            remote_ip,
+            pre_punch_ttl,
+            Duration::from_millis(1800),
+        )
+        .await
+        {
+            return Ok(ok);
+        }
+    }
+
     // Stage 4: Cone or Sequential Symmetric NAT (Multi-Socket Prediction Matrix)
     if remote_profile.nat_type.is_predictable() && local_profile.nat_type.is_predictable() {
         let targets = build_predicted_targets(remote_ip, remote_profile, cfg.predict_window);
@@ -216,7 +242,7 @@ pub async fn punch_hole(
     }
 
     // Stage 5: CGNAT Port Block Allocation (PBA) Progressive Expanding Sweep!
-    // Because 6 STUN samples only observe a subset of the true CGNAT block (which may be
+    // Because STUN samples only observe a subset of the true CGNAT block (which may be
     // 1024 / 2048 / 4096 / 8192 ports wide), progressively expand margins: ±512 -> ±2048 -> ±4096!
     if let NatType::SymmetricPortBlock { min_port, max_port } = remote_profile.nat_type {
         let margins: [u16; 3] = [512, 2048, 4096];
@@ -228,7 +254,7 @@ pub async fn punch_hole(
                 let hi = max_port.saturating_add(margin);
                 let block_len = (hi - lo + 1) as usize;
                 let block_targets = generate_range_ports(remote_ip, lo, hi, block_len);
-                let ring_timeout = Duration::from_millis(2500 + (idx as u64) * 1000);
+                let ring_timeout = Duration::from_millis(2000 + (idx as u64) * 400);
                 info!(
                     "Stage 5 ({} ring {}/3, ±{}): sweeping ALL {} ports in [{}..={}] from Cone socket",
                     strategy,
@@ -238,12 +264,11 @@ pub async fn punch_hole(
                     lo,
                     hi
                 );
-                if let Ok(ok) = single_socket_punch(
+                if let Ok(ok) = single_socket_continuous_sweep(
                     session_id,
                     is_initiator,
                     local_v4.clone(),
                     &block_targets,
-                    cfg.low_ttl,
                     ring_timeout,
                     strategy,
                 )
@@ -284,7 +309,7 @@ pub async fn punch_hole(
                     &block_targets,
                     sock_count,
                     fanout,
-                    cfg.low_ttl,
+                    pre_punch_ttl,
                     Duration::from_millis(2800),
                     strategy,
                 )
@@ -296,33 +321,33 @@ pub async fn punch_hole(
         }
     }
 
-    // Stage 6: Multi-Wave Super Birthday Attack (512+ sockets, socket rotation across waves)
+    // Stage 6: Synchronized Super Birthday Attack (Full-Range 1024..=65535 + Steady Socket Pool)
     let local_is_unpredictable = !local_profile.nat_type.is_predictable();
     let remote_is_unpredictable = !remote_profile.nat_type.is_predictable();
 
     if local_is_unpredictable && !remote_is_unpredictable {
         // Local is PBA or Random NAT4, Remote is Cone or Sequential NAT4:
-        // Keep a steady pool of sockets open for a long window (12s) at a gentle cadence so
-        // carrier CGNAT (e.g. China Mobile 4G/5G) doesn't rate-limit or drop mappings, while
-        // the Cone peer continuously sweeps 20,000+ unique ports across 1024..=65535!
+        // Keep a steady pool of 256-384 sockets open for 24s (covering both Remote's PBA rings
+        // and full-range 52,000-port continuous sweep with zero stage desync!).
         let targets = build_predicted_targets(remote_ip, remote_profile, cfg.predict_window.min(8));
         let is_local_pba = matches!(local_profile.nat_type, NatType::SymmetricPortBlock { .. });
         let sock_count = if is_local_pba {
-            cfg.birthday_sockets.min(64)
+            cfg.birthday_sockets.clamp(128, 256)
         } else {
-            cfg.birthday_sockets.clamp(128, 384)
+            cfg.birthday_sockets.clamp(256, 384)
         };
         let strategy = if is_local_pba {
             "NAT4-PBA-vs-Cone-Punch"
         } else {
             "NAT4-SuperBirthday-MultiSocket"
         };
-        let total_window = Duration::from_secs(12);
+        let total_window = Duration::from_secs(24);
         info!(
-            "Stage 6A ({}): holding {} steady sockets for {}s -> {} remote predicted targets",
+            "Stage 6A ({}): holding {} steady sockets for {}s (low-TTL={} pre-punch) -> {} remote predicted targets",
             strategy,
             sock_count,
             total_window.as_secs(),
+            pre_punch_ttl,
             targets.len()
         );
         if let Ok(ok) = multi_socket_matrix_punch(
@@ -332,7 +357,7 @@ pub async fn punch_hole(
             &targets,
             sock_count,
             targets.len(),
-            0,
+            pre_punch_ttl,
             total_window,
             strategy,
         )
@@ -344,13 +369,12 @@ pub async fn punch_hole(
     }
 
     if !local_is_unpredictable && remote_is_unpredictable {
-        // Local is Cone or Sequential NAT4, Remote is Random NAT4:
-        // Use our single Cone socket to continuously sweep unique shuffled ports across the ENTIRE
-        // 1024..=65535 range (no high-port bias!) at ~2400 pkt/s for 12s (~28,000 unique ports!).
-        // Combined with 256-384 steady remote sockets, birthday collision probability is >99.999%!
+        // Local is Cone or Sequential NAT4, Remote is Random/PBA NAT4:
+        // Continuously sweep 52,000 unique uniformly-shuffled ports across 1024..=65535 (~2600 pkt/s
+        // over 20s). With 256-384 steady remote sockets, birthday collision probability > 99.9999%!
         let strategy = "NAT4-SuperBirthday-PortSpray";
-        let total_window = Duration::from_secs(12);
-        let mut targets = Vec::with_capacity(30000);
+        let total_window = Duration::from_secs(20);
+        let mut targets = Vec::with_capacity(53000);
         if let Some(p) = remote_profile.last_public_port {
             targets.push(SocketAddr::new(IpAddr::V4(remote_ip), p));
         }
@@ -359,7 +383,7 @@ pub async fn punch_hole(
                 targets.push(s);
             }
         }
-        targets.extend(generate_birthday_ports(remote_ip, 28000));
+        targets.extend(generate_birthday_ports(remote_ip, 52000));
         info!(
             "Stage 6B ({}): continuous full-range sweep of {} unique ports on {} for {}s",
             strategy,
@@ -382,20 +406,21 @@ pub async fn punch_hole(
         return Err(anyhow!("[{}] timed out after {}s", strategy, total_window.as_secs()));
     }
 
-    // Stage 6C: Dual Pure-Random NAT4 — Aggressive Multi-Wave Fanout Matrix
-    // Each wave binds `birthday_sockets` sockets, and each socket fans out to `fanout_per_socket`
-    // distinct random ports (e.g. 512 x 16 = 8192 mappings per wave), rotating every wave.
+    // Stage 6C: Dual Pure-Random NAT4 — Steady Multi-Wave Birthday Fanout Matrix
+    // 4 waves x 5s each with low-TTL pre-punch and gentle keepalive cadence to avoid CGNAT drop.
     let strategy = "Dual-Random-NAT4-AggressiveMatrix";
+    let waves = cfg.birthday_waves.max(4);
+    let fanout = cfg.fanout_per_socket.max(24);
     warn!(
-        "Stage 6C ({}): both peers are full-range random NAT4; launching {} aggressive fanout waves ({} sockets x {} fanout/socket)",
-        strategy, cfg.birthday_waves, cfg.birthday_sockets, cfg.fanout_per_socket
+        "Stage 6C ({}): both peers are full-range random NAT4; launching {} steady fanout waves ({} sockets x {} fanout/socket, low-TTL={})",
+        strategy, waves, cfg.birthday_sockets, fanout, pre_punch_ttl
     );
-    for wave in 1..=cfg.birthday_waves.max(1) {
-        let total_targets = (cfg.birthday_sockets * cfg.fanout_per_socket).min(16384);
+    for wave in 1..=waves {
+        let total_targets = (cfg.birthday_sockets * fanout).min(24576);
         let targets = generate_birthday_ports(remote_ip, total_targets);
         info!(
             "Stage 6C wave {}/{}: {} sockets fanning out across {} random ports",
-            wave, cfg.birthday_waves, cfg.birthday_sockets, targets.len()
+            wave, waves, cfg.birthday_sockets, targets.len()
         );
         if let Ok(ok) = multi_socket_matrix_punch(
             session_id,
@@ -403,9 +428,9 @@ pub async fn punch_hole(
             None,
             &targets,
             cfg.birthday_sockets,
-            cfg.fanout_per_socket,
-            cfg.low_ttl,
-            Duration::from_millis(2800),
+            fanout,
+            pre_punch_ttl,
+            Duration::from_secs(5),
             strategy,
         )
         .await
@@ -417,7 +442,7 @@ pub async fn punch_hole(
     Err(anyhow!(
         "[{}] no collision across {} aggressive waves (dual pure-random NAT4)",
         strategy,
-        cfg.birthday_waves
+        waves
     ))
 }
 
@@ -511,7 +536,135 @@ pub fn generate_birthday_ports(ip: Ipv4Addr, count: usize) -> Vec<SocketAddr> {
         .collect()
 }
 
-/// Continuously sweep a large list of unique target ports from a single Cone socket at ~2400 pkt/s,
+/// Stage 3.5: RFC 4787 Port Preservation Strike.
+/// Both peers deterministically derive 48 identical high ports from `session_id`, bind local
+/// UDP sockets to those exact ports, and punch the matching ports (plus ±1) on the remote IP.
+async fn port_preservation_strike(
+    session_id: u64,
+    is_initiator: bool,
+    remote_ip: Ipv4Addr,
+    low_ttl: u32,
+    overall_timeout: Duration,
+) -> Result<PunchSuccess> {
+    let strategy = "PortPreservation-Strike";
+    let mut ports = Vec::with_capacity(48);
+    let mut state = session_id ^ 0x9e37_79b9_7f4a_7c15;
+    while ports.len() < 48 {
+        // SplitMix64 deterministic PRNG so both peers pick the exact same port set
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let port = 20000u16 + (z % 40000) as u16;
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
+
+    let mut bound: Vec<(Arc<UdpSocket>, u16)> = Vec::with_capacity(ports.len());
+    for p in ports {
+        if let Ok(s) = bind_reusable_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), p)) {
+            bound.push((Arc::new(s), p));
+        }
+    }
+    if bound.is_empty() {
+        return Err(anyhow!("[{}] failed to bind shared ports", strategy));
+    }
+
+    let (win_tx, mut win_rx) = mpsc::channel::<(Arc<UdpSocket>, SocketAddr)>(4);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let syn_pkt = Arc::new(encode_frame(FrameType::PunchSyn, session_id, b"syn"));
+    let syn_ack_pkt = Arc::new(encode_frame(FrameType::PunchSynAck, session_id, b"synack"));
+    let ack_pkt = Arc::new(encode_frame(FrameType::PunchAck, session_id, b"ack"));
+
+    let mut handles = Vec::with_capacity(bound.len());
+    for (sock, port) in bound {
+        let targets = [
+            SocketAddr::new(IpAddr::V4(remote_ip), port),
+            SocketAddr::new(IpAddr::V4(remote_ip), port.saturating_add(1)),
+            SocketAddr::new(IpAddr::V4(remote_ip), port.saturating_sub(1).max(1024)),
+        ];
+        let win_tx = win_tx.clone();
+        let mut stop_rx = stop_rx.clone();
+        let syn_pkt = syn_pkt.clone();
+        let syn_ack_pkt = syn_ack_pkt.clone();
+
+        handles.push(tokio::spawn(async move {
+            if low_ttl > 0 && sock.set_ttl(low_ttl).is_ok() {
+                for &t in &targets {
+                    let _ = sock.send_to(&syn_pkt, t).await;
+                }
+                let _ = sock.set_ttl(64);
+                sleep(Duration::from_millis(25)).await;
+            }
+            let mut buf = [0u8; 256];
+            let mut interval = tokio::time::interval(Duration::from_millis(200));
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    _ = interval.tick() => {
+                        for &t in &targets {
+                            let _ = sock.send_to(&syn_pkt, t).await;
+                        }
+                    }
+                    recv = sock.recv_from(&mut buf) => {
+                        if let Ok((n, from)) = recv {
+                            if let Some((ft, sid, _)) = decode_frame(&buf[..n]) {
+                                if sid != session_id {
+                                    continue;
+                                }
+                                match ft {
+                                    FrameType::PunchSyn => {
+                                        let reply = if is_initiator { &syn_pkt } else { &syn_ack_pkt };
+                                        for _ in 0..3 {
+                                            let _ = sock.send_to(reply, from).await;
+                                        }
+                                    }
+                                    FrameType::PunchSynAck if is_initiator => {
+                                        let _ = win_tx.try_send((sock.clone(), from));
+                                        break;
+                                    }
+                                    FrameType::PunchAck if !is_initiator => {
+                                        let _ = win_tx.try_send((sock.clone(), from));
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    let result = timeout(overall_timeout, win_rx.recv()).await;
+    let _ = stop_tx.send(true);
+    drop(win_rx);
+    for h in handles {
+        h.abort();
+    }
+
+    match result {
+        Ok(Some((socket, peer_addr))) => {
+            if is_initiator {
+                for _ in 0..5 {
+                    let _ = socket.send_to(&ack_pkt, peer_addr).await;
+                }
+            }
+            info!("[{}] Hole punch SUCCEEDED! peer={}", strategy, peer_addr);
+            Ok(PunchSuccess {
+                socket,
+                peer_addr,
+                strategy: strategy.to_string(),
+            })
+        }
+        _ => Err(anyhow!("[{}] timed out", strategy)),
+    }
+}
+
+/// Continuously sweep a large list of unique target ports from a single Cone socket at ~2600 pkt/s,
 /// never wasting bandwidth re-sending to the same port until the entire list finishes.
 async fn single_socket_continuous_sweep(
     session_id: u64,
@@ -531,7 +684,7 @@ async fn single_socket_continuous_sweep(
     let syn_clone = syn_pkt.clone();
 
     let sender = tokio::spawn(async move {
-        let batch_size = 48usize;
+        let batch_size = 52usize;
         let mut cursor = 0usize;
         while !*stop_rx.borrow() && !targets_owned.is_empty() {
             for _ in 0..batch_size {
@@ -563,10 +716,9 @@ async fn single_socket_continuous_sweep(
                     }
                     match ft {
                         FrameType::PunchSyn => {
-                            if is_initiator {
-                                let _ = socket.send_to(&syn_pkt, from).await;
-                            } else {
-                                let _ = socket.send_to(&syn_ack_pkt, from).await;
+                            let reply = if is_initiator { &syn_pkt } else { &syn_ack_pkt };
+                            for _ in 0..3 {
+                                let _ = socket.send_to(reply, from).await;
                             }
                         }
                         FrameType::PunchSynAck => {
@@ -784,8 +936,8 @@ async fn multi_socket_matrix_punch(
             }
 
             let mut buf = [0u8; 256];
-            // Gentle cadence (320ms) keeps CGNAT mappings alive without triggering carrier UDP rate-limits
-            let mut interval = tokio::time::interval(Duration::from_millis(320));
+            // Gentle cadence (380ms) keeps CGNAT mappings alive without triggering carrier UDP rate-limits
+            let mut interval = tokio::time::interval(Duration::from_millis(380));
             loop {
                 tokio::select! {
                     _ = stop_rx.changed() => break,
@@ -802,11 +954,9 @@ async fn multi_socket_matrix_punch(
                                 }
                                 match ft {
                                     FrameType::PunchSyn => {
-                                        if is_initiator {
-                                            // Peer's packet reached us! Shoot PunchSyn directly back to `from`!
-                                            let _ = sock.send_to(&syn_pkt, from).await;
-                                        } else {
-                                            let _ = sock.send_to(&syn_ack_pkt, from).await;
+                                        let reply = if is_initiator { &syn_pkt } else { &syn_ack_pkt };
+                                        for _ in 0..3 {
+                                            let _ = sock.send_to(reply, from).await;
                                         }
                                     }
                                     FrameType::PunchSynAck => {

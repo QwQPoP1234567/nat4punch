@@ -251,10 +251,10 @@ pub fn classify_nat(samples: &[SocketAddr]) -> NatType {
         }
     }
 
-    // Detect CGNAT Port Block Allocation (PBA): ports look random, but stay within a <= 4096 port block
+    // Detect CGNAT Port Block Allocation (PBA): ports look random, but stay within a <= 8192 port block
     let min_port = *ports.iter().min().unwrap();
     let max_port = *ports.iter().max().unwrap();
-    if samples.len() >= 3 && max_port.saturating_sub(min_port) <= 4096 {
+    if samples.len() >= 3 && max_port.saturating_sub(min_port) <= 8192 {
         return NatType::SymmetricPortBlock { min_port, max_port };
     }
 
@@ -341,7 +341,7 @@ pub async fn build_nat_profile(
     stun_servers: &[String],
     enable_upnp: bool,
 ) -> NatProfile {
-    let (nat_type, samples) = probe_ipv4_nat(socket_v4, stun_servers, 6).await;
+    let (nat_type, samples) = probe_ipv4_nat(socket_v4, stun_servers, 8).await;
     let public_ipv4 = samples.last().map(|s| s.ip().to_string());
     let last_public_port = samples.last().map(|s| s.port());
 

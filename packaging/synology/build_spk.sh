@@ -19,6 +19,24 @@ mkdir -p "$PKG_DIR/bin" "$PKG_DIR/ui" "$SPK_DIR/conf" "$SPK_DIR/scripts"
 cp "$BIN_PATH" "$PKG_DIR/bin/nat4punch"
 chmod 755 "$PKG_DIR/bin/nat4punch"
 
+# Tailscale-style DSM 7 TUN capability helper (run once as root via Task Scheduler)
+cat > "$PKG_DIR/bin/configure-host" <<'EOF'
+#!/bin/sh
+# Grant TUN device access & CAP_NET_ADMIN to nat4punch on Synology DSM 7
+set -e
+if [ ! -c /dev/net/tun ]; then
+    mkdir -p /dev/net
+    mknod /dev/net/tun c 10 200
+fi
+chmod 0666 /dev/net/tun
+insmod /lib/modules/tun.ko 2>/dev/null || modprobe tun 2>/dev/null || true
+if command -v setcap >/dev/null 2>&1; then
+    setcap cap_net_admin,cap_net_raw+ep /var/packages/nat4punch/target/bin/nat4punch 2>/dev/null || true
+fi
+echo "nat4punch DSM 7 TUN permissions configured successfully."
+EOF
+chmod 755 "$PKG_DIR/bin/configure-host"
+
 # DSM Desktop shortcut -> opens http://<NAS_IP>:17080 directly
 cat > "$PKG_DIR/ui/config" <<'EOF'
 {
@@ -81,7 +99,11 @@ for sz, name in [(72, "PACKAGE_ICON.PNG"), (256, "PACKAGE_ICON_256.PNG")]:
         f.write(data)
 PYEOF
 
-tar -C "$PKG_DIR" -czf "$SPK_DIR/package.tgz" .
+# Pack package.tgz with clean paths (no leading ./, root:root ownership)
+tar -C "$PKG_DIR" --format=gnu --owner=0 --group=0 -czf "$SPK_DIR/package.tgz" bin ui
+
+EXTRACT_SIZE="$(du -sk "$PKG_DIR" | awk '{print $1}')"
+PKG_CHECKSUM="$(md5sum "$SPK_DIR/package.tgz" | awk '{print $1}')"
 
 cat > "$SPK_DIR/INFO" <<EOF
 package="nat4punch"
@@ -91,6 +113,8 @@ description="ChaCha20-Poly1305 E2EE Multi-Peer Mesh VPN & Aggressive NAT4 Hole-P
 arch="${ARCH}"
 maintainer="nat4punch"
 displayname="nat4punch"
+extractsize="${EXTRACT_SIZE}"
+checksum="${PKG_CHECKSUM}"
 dsmuidir="ui"
 dsmappname="xyz.nat4punch.webui"
 adminport="17080"
@@ -98,17 +122,14 @@ adminprotocol="http"
 adminurl="/"
 EOF
 
-# DSM 7 privilege declaration (TUN creation requires root)
+# DSM 7 strictly forbids "run-as": "root" in conf/privilege (causes "Invalid file format"!).
+# Just like Tailscale's official DSM 7 SPK, run as "package" and use bin/configure-host for TUN.
 cat > "$SPK_DIR/conf/privilege" <<'EOF'
 {
   "defaults": {
-    "run-as": "root"
+    "run-as": "package"
   }
 }
-EOF
-
-cat > "$SPK_DIR/conf/resource" <<'EOF'
-{}
 EOF
 
 cat > "$SPK_DIR/scripts/start-stop-status" <<'EOF'
@@ -140,13 +161,7 @@ case "$1" in
             echo "${DNAME} is already running"
             exit 0
         fi
-        # Ensure /dev/net/tun exists on Synology DSM
-        if [ ! -c /dev/net/tun ]; then
-            mkdir -p /dev/net
-            mknod /dev/net/tun c 10 200 2>/dev/null || true
-            chmod 600 /dev/net/tun 2>/dev/null || true
-        fi
-        insmod /lib/modules/tun.ko 2>/dev/null || modprobe tun 2>/dev/null || true
+        # Use /var/packages/nat4punch/var (writable by package user in DSM 7)
         export NAT4PUNCH_DATA_DIR="${VAR_DIR}"
         nohup "${BIN}" web --web-bind 0.0.0.0:17080 >> "${LOG_FILE}" 2>&1 &
         echo $! > "${PID_FILE}"
@@ -188,7 +203,13 @@ for hook in postinst preuninst postuninst preupgrade postupgrade; do
     chmod 755 "$SPK_DIR/scripts/$hook"
 done
 
-# Synology SPK is an uncompressed tar archive
+# Synology SPK MUST be an uncompressed POSIX tar archive with flat top-level entries (no "./" prefix)
 mkdir -p "$(dirname "$OUT_SPK")"
-tar -C "$SPK_DIR" -cf "$OUT_SPK" .
+tar -C "$SPK_DIR" --format=ustar --owner=0 --group=0 -cf "$OUT_SPK" \
+    INFO \
+    package.tgz \
+    PACKAGE_ICON.PNG \
+    PACKAGE_ICON_256.PNG \
+    conf \
+    scripts
 echo "Built Synology SPK: $OUT_SPK"

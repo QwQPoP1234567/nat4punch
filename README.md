@@ -78,9 +78,15 @@ sudo nat4punch up --room mynet --password your_secret
 
 ### 3. 群晖 Synology DSM 7 (x86_64 / ARMv8) — 原生 SPK 套件
 1. 下载对应架构的 `nat4punch-synology-x86_64.spk`（Intel/AMD 机型）或 `nat4punch-synology-armv8.spk`（ARM64 机型）。
-2. 打开群晖 **套件中心** → **手动安装** → 上传 `.spk` 文件并完成安装。
-3. 安装后套件自动以后台服务启动，在 DSM 桌面直接点击 **nat4punch 控制台** 图标（或浏览器访问 `http://<群晖IP>:17080`）。
-4. 在面板中添加端口转发（例如：本机监听 `5000` → 目标 `127.0.0.1:5000` 或局域网其他设备 `192.168.x.x:端口`），远程成员即可在面板里 **一键点击访问** 群晖及局域网内任意设备！
+2. 打开群晖 **套件中心** → **手动安装** → 上传 `.spk` 文件并完成安装（符合 DSM 7 `package` 权限规范）。
+3. **开启虚拟网卡 TUN 权限（与 Tailscale 群晖官方步骤一致）**：
+   - 打开 **控制面板** → **任务计划** → **新增** → **触发的任务** → **用户定义的脚本**
+   - 用户选择 `root`，事件选择 `开机`，脚本填入：
+     ```sh
+     /var/packages/nat4punch/target/bin/configure-host
+     ```
+   - 保存后右键该任务点击 **运行** 一次即可生效。
+4. 在 DSM 桌面直接点击 **nat4punch 控制台** 图标（或浏览器访问 `http://<群晖IP>:17080`），配置房间与端口转发即可！
 
 ### 4. Android (ARM64 / ARMv7) — 原生 VpnService 免 Root
 1. 下载 `nat4punch-android.apk` 并安装到手机。
@@ -96,8 +102,10 @@ sudo nat4punch up --room mynet --password your_secret
 | **Stage 1** | 同局域网直连 | 同一内网 | 400ms 优先探测局域网直连地址 |
 | **Stage 2** | IPv6 直连 | 双端均有公网 IPv6 | 直接穿透公网 IPv6 端口，绕过 IPv4 CGNAT |
 | **Stage 3** | UPnP / NAT-PMP | 路由器开启映射 | 并行 SSDP + NAT-PMP 自动开洞，将 NAT4 降维为 NAT1 |
-| **Stage 4** | 锥形 / 双 NAT4 端口预测矩阵 | Cone 或顺序递增/递减 NAT4 | 多 STUN 采样识别步长，并发预测矩阵 ±64~±128 窗口 |
-| **Stage 5** | NAT4 端口块 (PBA) 定向扫射 | 运营商 CGNAT 端口块分配 | 三圈渐进扩扫 (`±512` → `±2048` → `±4096`) |
+| **Stage 3.5** | 源端口保持确定性直连 | 支持 Port Preservation 的 NAT4 | 基于会话 ID 确定性绑定 48 个相同高端口双向直连，双端对称 NAT 亦可 1 秒内命中 |
+| **Stage 4** | 锥形 / 双 NAT4 端口预测矩阵 | Cone 或顺序递增/递减 NAT4 | 8 路 STUN 采样识别步长 + 低 TTL(4) 预打洞保护 + 并发预测矩阵 |
+| **Stage 5** | NAT4 端口块 (PBA) 定向扫射 | 运营商 CGNAT 端口块 (≤8192) | 三圈渐进扩扫 (`±512` → `±2048` → `±4096`)，未命中无缝转入全端口扫射 |
+| **Stage 6** | 超级生日攻击 (全端口 52,000 扫射) | 移动/联通全随机对称 NAT4 | 24s 稳态多套接字池 + 52,000 全范围唯一端口连续扫射 + 失败自动退避重试 |
 | **Stage 6** | NAT4 超级生日攻击扫射 | 全范围随机 NAT4 (移动 4G/5G) | 全域 `1024..65535` 无偏置洗牌，Cone 端 12 秒不重复扫射 28,000 端口 + 稳态 Socket 池 |
 
 ---

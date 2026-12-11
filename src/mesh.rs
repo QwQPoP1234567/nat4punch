@@ -625,158 +625,220 @@ async fn register_and_punch_peer(
 
     let task_handle = tokio::spawn(async move {
         let is_initiator = my_peer_id < remote_peer_id;
-        let sock_v4 = match bind_reusable_udp("0.0.0.0:0".parse().unwrap()) {
-            Ok(s) => Arc::new(s),
-            Err(e) => {
-                warn!("[Mesh {}] bind v4 failed: {}", remote_vip, e);
+        let mut attempt = 0u32;
+
+        loop {
+            attempt += 1;
+            // Exit cleanly if peer left the room
+            if !peers.read().await.contains_key(&remote_vip) {
                 return;
             }
-        };
-        let sock_v6 = if !punch_cfg.disable_ipv6 {
-            bind_reusable_udp("[::]:0".parse().unwrap())
-                .ok()
-                .map(Arc::new)
-        } else {
-            None
-        };
-
-        let mut local_profile = build_nat_profile(
-            &sock_v4,
-            sock_v6.as_deref(),
-            &stun_servers,
-            !punch_cfg.disable_upnp,
-        )
-        .await;
-        info!(
-            "[Mesh {}] 本机 NAT 探测完成: type={:?}, ipv4={:?}:{:?}, ipv6={:?}",
-            remote_vip,
-            local_profile.nat_type,
-            local_profile.public_ipv4,
-            local_profile.last_public_port,
-            local_profile.public_ipv6
-        );
-        app_state.status.write().await.local_nat_type = format!("{:?}", local_profile.nat_type);
-
-        let profile_msg = SignalMsg::Profile {
-            session_id,
-            profile: local_profile.clone(),
-            to: Some(remote_peer_id.clone()),
-            from: Some(my_peer_id.clone()),
-        };
-        if let Ok(json) = serde_json::to_string(&profile_msg) {
-            let _ = ws_tx.send(Message::Text(json));
-        }
-
-        let mut remote_profile: NatProfile = match timeout(Duration::from_secs(20), async {
-            while let Some(msg) = sig_rx.recv().await {
-                if let SignalMsg::Profile { profile, .. } = msg {
-                    return Some(profile);
-                }
-            }
-            None
-        })
-        .await
-        {
-            Ok(Some(p)) => p,
-            _ => {
-                warn!(
-                    "[Mesh {}] 等待对端 {} 的 Profile 超时 (20s)，对端可能已离线",
-                    remote_vip, remote_peer_id
+            if attempt > 1 {
+                info!(
+                    "[Mesh {}] 第 {} 轮自动重新打洞启动 (刷新 NAT 端口并与对端同步)...",
+                    remote_vip, attempt
                 );
                 if let Some(st) = peers.write().await.get_mut(&remote_vip) {
                     if !enable_relay {
-                        st.route = PeerRoute::Failed("对端信令无响应(超时)".to_string());
+                        st.route = PeerRoute::Punching;
                     }
                 }
                 sync_peers_to_app_state(&peers, &app_state).await;
-                return;
             }
-        };
 
-        info!(
-            "[Mesh {}] 收到对端 NAT 信息: type={:?}, ipv4={:?}:{:?}, ipv6={:?}",
-            remote_vip,
-            remote_profile.nat_type,
-            remote_profile.public_ipv4,
-            remote_profile.last_public_port,
-            remote_profile.public_ipv6
-        );
+            // Drain any stale signaling messages from a previous attempt
+            while sig_rx.try_recv().is_ok() {}
 
-        let fresh_port = if local_profile.nat_type.is_symmetric() {
-            refresh_base_port(&sock_v4, &stun_servers).await
-        } else {
-            local_profile.last_public_port
-        };
-        if let Some(p) = fresh_port {
-            local_profile.last_public_port = Some(p);
-        }
+            let sock_v4 = match bind_reusable_udp("0.0.0.0:0".parse().unwrap()) {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    warn!("[Mesh {}] bind v4 failed: {}", remote_vip, e);
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    continue;
+                }
+            };
+            let sock_v6 = if !punch_cfg.disable_ipv6 {
+                bind_reusable_udp("[::]:0".parse().unwrap())
+                    .ok()
+                    .map(Arc::new)
+            } else {
+                None
+            };
 
-        let ready_msg = SignalMsg::PunchReady {
-            session_id,
-            fresh_port,
-            to: Some(remote_peer_id.clone()),
-            from: Some(my_peer_id.clone()),
-        };
-        if let Ok(json) = serde_json::to_string(&ready_msg) {
-            let _ = ws_tx.send(Message::Text(json));
-        }
+            let mut local_profile = build_nat_profile(
+                &sock_v4,
+                sock_v6.as_deref(),
+                &stun_servers,
+                !punch_cfg.disable_upnp,
+            )
+            .await;
+            info!(
+                "[Mesh {}] 本机 NAT 探测完成 (第{}轮): type={:?}, ipv4={:?}:{:?}, ipv6={:?}",
+                remote_vip,
+                attempt,
+                local_profile.nat_type,
+                local_profile.public_ipv4,
+                local_profile.last_public_port,
+                local_profile.public_ipv6
+            );
+            app_state.status.write().await.local_nat_type = format!("{:?}", local_profile.nat_type);
 
-        if let Ok(Some(SignalMsg::PunchReady {
-            fresh_port: Some(rp),
-            ..
-        })) = timeout(Duration::from_secs(12), sig_rx.recv()).await
-        {
-            remote_profile.last_public_port = Some(rp);
-        }
+            let profile_msg = SignalMsg::Profile {
+                session_id,
+                profile: local_profile.clone(),
+                to: Some(remote_peer_id.clone()),
+                from: Some(my_peer_id.clone()),
+            };
+            if let Ok(json) = serde_json::to_string(&profile_msg) {
+                let _ = ws_tx.send(Message::Text(json));
+            }
 
-        match punch_hole(
-            session_id,
-            is_initiator,
-            sock_v4,
-            sock_v6,
-            &local_profile,
-            &remote_profile,
-            &punch_cfg,
-        )
-        .await
-        {
-            Ok(success) => {
-                info!(
-                    "[Mesh {}] 打洞成功! P2P 直连已建立: {} ({})",
-                    remote_vip, success.peer_addr, success.strategy
-                );
-                let direct_sock = success.socket.clone();
-                let direct_addr = success.peer_addr;
-
-                {
-                    let mut guard = peers.write().await;
-                    if let Some(st) = guard.get_mut(&remote_vip) {
-                        st.route = PeerRoute::DirectUdp {
-                            socket: direct_sock.clone(),
-                            peer_addr: direct_addr,
-                            strategy: success.strategy,
-                            last_seen: Instant::now(),
-                        };
-                    } else {
-                        return;
+            let mut remote_profile: NatProfile = match timeout(Duration::from_secs(20), async {
+                while let Some(msg) = sig_rx.recv().await {
+                    if let SignalMsg::Profile { profile, .. } = msg {
+                        return Some(profile);
                     }
                 }
-                sync_peers_to_app_state(&peers, &app_state).await;
+                None
+            })
+            .await
+            {
+                Ok(Some(p)) => p,
+                _ => {
+                    warn!(
+                        "[Mesh {}] 等待对端 {} 的 Profile 超时 (20s)，15 秒后自动重试",
+                        remote_vip, remote_peer_id
+                    );
+                    if let Some(st) = peers.write().await.get_mut(&remote_vip) {
+                        if !enable_relay {
+                            st.route = PeerRoute::Failed("对端信令无响应(等待重试)".to_string());
+                        }
+                    }
+                    sync_peers_to_app_state(&peers, &app_state).await;
+                    // Wake early if remote peer sends a new Profile
+                    let _ = timeout(Duration::from_secs(15), sig_rx.recv()).await;
+                    continue;
+                }
+            };
 
-                // Dedicated E2EE Direct UDP reader -> OS TUN
-                let mut buf = vec![0u8; 65536];
-                let mut last_warn_at: Option<Instant> = None;
-                loop {
-                    match direct_sock.recv_from(&mut buf).await {
-                        Ok((n, _from)) => match decode_encrypted_frame(&cipher, &buf[..n]) {
-                            DecodeE2eeResult::Ok(ft, sid, payload) => {
-                                if sid != session_id {
-                                    continue;
-                                }
-                                match ft {
-                                    FrameType::IpPacket => {
-                                        if payload.len() >= 20 && (payload[0] >> 4) == 4 {
-                                            let _ = tx_to_os.send(payload);
+            info!(
+                "[Mesh {}] 收到对端 NAT 信息: type={:?}, ipv4={:?}:{:?}, ipv6={:?}",
+                remote_vip,
+                remote_profile.nat_type,
+                remote_profile.public_ipv4,
+                remote_profile.last_public_port,
+                remote_profile.public_ipv6
+            );
+
+            let fresh_port = if local_profile.nat_type.is_symmetric() {
+                refresh_base_port(&sock_v4, &stun_servers).await
+            } else {
+                local_profile.last_public_port
+            };
+            if let Some(p) = fresh_port {
+                local_profile.last_public_port = Some(p);
+            }
+
+            let ready_msg = SignalMsg::PunchReady {
+                session_id,
+                fresh_port,
+                to: Some(remote_peer_id.clone()),
+                from: Some(my_peer_id.clone()),
+            };
+            if let Ok(json) = serde_json::to_string(&ready_msg) {
+                let _ = ws_tx.send(Message::Text(json));
+            }
+
+            if let Ok(Some(SignalMsg::PunchReady {
+                fresh_port: Some(rp),
+                ..
+            })) = timeout(Duration::from_secs(12), sig_rx.recv()).await
+            {
+                remote_profile.last_public_port = Some(rp);
+            }
+
+            match punch_hole(
+                session_id,
+                is_initiator,
+                sock_v4,
+                sock_v6,
+                &local_profile,
+                &remote_profile,
+                &punch_cfg,
+            )
+            .await
+            {
+                Ok(success) => {
+                    info!(
+                        "[Mesh {}] 打洞成功! P2P 直连已建立: {} ({})",
+                        remote_vip, success.peer_addr, success.strategy
+                    );
+                    let direct_sock = success.socket.clone();
+                    let direct_addr = success.peer_addr;
+
+                    {
+                        let mut guard = peers.write().await;
+                        if let Some(st) = guard.get_mut(&remote_vip) {
+                            st.route = PeerRoute::DirectUdp {
+                                socket: direct_sock.clone(),
+                                peer_addr: direct_addr,
+                                strategy: success.strategy,
+                                last_seen: Instant::now(),
+                            };
+                        } else {
+                            return;
+                        }
+                    }
+                    sync_peers_to_app_state(&peers, &app_state).await;
+
+                    // Dedicated E2EE Direct UDP reader -> OS TUN
+                    let mut buf = vec![0u8; 65536];
+                    let mut last_warn_at: Option<Instant> = None;
+                    loop {
+                        // Also exit direct loop if Task C marked this link stale/failed
+                        let still_direct = peers
+                            .read()
+                            .await
+                            .get(&remote_vip)
+                            .map(|st| matches!(st.route, PeerRoute::DirectUdp { .. }))
+                            .unwrap_or(false);
+                        if !still_direct {
+                            warn!("[Mesh {}] 直连链路已中断，准备自动重新打洞...", remote_vip);
+                            break;
+                        }
+
+                        match timeout(Duration::from_secs(5), direct_sock.recv_from(&mut buf)).await
+                        {
+                            Err(_) => continue,
+                            Ok(Ok((n, _from))) => match decode_encrypted_frame(&cipher, &buf[..n]) {
+                                DecodeE2eeResult::Ok(ft, sid, payload) => {
+                                    if sid != session_id {
+                                        continue;
+                                    }
+                                    match ft {
+                                        FrameType::IpPacket => {
+                                            if payload.len() >= 20 && (payload[0] >> 4) == 4 {
+                                                let _ = tx_to_os.send(payload);
+                                                if let Some(st) =
+                                                    peers.write().await.get_mut(&remote_vip)
+                                                {
+                                                    if let PeerRoute::DirectUdp {
+                                                        last_seen, ..
+                                                    } = &mut st.route
+                                                    {
+                                                        *last_seen = Instant::now();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        FrameType::Ping => {
+                                            let pong = encode_encrypted_frame(
+                                                &cipher,
+                                                FrameType::Pong,
+                                                session_id,
+                                                &payload,
+                                            );
+                                            let _ = direct_sock.send_to(&pong, direct_addr).await;
                                             if let Some(st) =
                                                 peers.write().await.get_mut(&remote_vip)
                                             {
@@ -787,107 +849,101 @@ async fn register_and_punch_peer(
                                                 }
                                             }
                                         }
-                                    }
-                                    FrameType::Ping => {
-                                        let pong = encode_encrypted_frame(
-                                            &cipher,
-                                            FrameType::Pong,
-                                            session_id,
-                                            &payload,
-                                        );
-                                        let _ = direct_sock.send_to(&pong, direct_addr).await;
-                                        if let Some(st) =
-                                            peers.write().await.get_mut(&remote_vip)
-                                        {
-                                            if let PeerRoute::DirectUdp { last_seen, .. } =
-                                                &mut st.route
-                                            {
-                                                *last_seen = Instant::now();
-                                            }
-                                        }
-                                    }
-                                    FrameType::Pong => {
-                                        if payload.len() == 8 {
-                                            let sent =
-                                                u64::from_be_bytes(payload.try_into().unwrap());
-                                            let rtt =
-                                                now_us().saturating_sub(sent) as f64 / 1000.0;
-                                            if let Some(st) =
-                                                peers.write().await.get_mut(&remote_vip)
-                                            {
-                                                st.rtt_ms = Some(rtt);
-                                                st.ping_recv += 1;
-                                                if let PeerRoute::DirectUdp {
-                                                    last_seen, ..
-                                                } = &mut st.route
+                                        FrameType::Pong => {
+                                            if payload.len() == 8 {
+                                                let sent =
+                                                    u64::from_be_bytes(payload.try_into().unwrap());
+                                                let rtt =
+                                                    now_us().saturating_sub(sent) as f64 / 1000.0;
+                                                if let Some(st) =
+                                                    peers.write().await.get_mut(&remote_vip)
                                                 {
-                                                    *last_seen = Instant::now();
+                                                    st.rtt_ms = Some(rtt);
+                                                    st.ping_recv += 1;
+                                                    if let PeerRoute::DirectUdp {
+                                                        last_seen,
+                                                        ..
+                                                    } = &mut st.route
+                                                    {
+                                                        *last_seen = Instant::now();
+                                                    }
                                                 }
                                             }
                                         }
+                                        _ => {}
                                     }
-                                    _ => {}
                                 }
-                            }
-                            DecodeE2eeResult::PlaintextFrame(ft) => {
-                                // Ignore trailing punch handshake packets right after punch completes
-                                if !matches!(
-                                    ft,
-                                    FrameType::PunchSyn
-                                        | FrameType::PunchSynAck
-                                        | FrameType::PunchAck
-                                ) && last_warn_at
-                                    .map(|t| t.elapsed() >= Duration::from_secs(5))
-                                    .unwrap_or(true)
+                                DecodeE2eeResult::PlaintextFrame(ft) => {
+                                    if !matches!(
+                                        ft,
+                                        FrameType::PunchSyn
+                                            | FrameType::PunchSynAck
+                                            | FrameType::PunchAck
+                                    ) && last_warn_at
+                                        .map(|t| t.elapsed() >= Duration::from_secs(5))
+                                        .unwrap_or(true)
+                                    {
+                                        warn!(
+                                            "[Mesh {}] 收到未加密的旧版数据包 ({:?})，请确保两端都升级为新版加密程序!",
+                                            remote_vip, ft
+                                        );
+                                        last_warn_at = Some(Instant::now());
+                                    }
+                                }
+                                DecodeE2eeResult::AuthFailed => {
+                                    if last_warn_at
+                                        .map(|t| t.elapsed() >= Duration::from_secs(5))
+                                        .unwrap_or(true)
+                                    {
+                                        warn!(
+                                            "[Mesh {}] ChaCha20-Poly1305 解密认证失败，请检查两端房间号与密码是否完全一致!",
+                                            remote_vip
+                                        );
+                                        last_warn_at = Some(Instant::now());
+                                    }
+                                }
+                                DecodeE2eeResult::Invalid => {}
+                            },
+                            Ok(Err(e)) => {
+                                if e.kind() == std::io::ErrorKind::ConnectionReset
+                                    || e.raw_os_error() == Some(10054)
                                 {
-                                    warn!(
-                                        "[Mesh {}] 收到未加密的旧版数据包 ({:?})，请确保两端都升级为新版加密程序!",
-                                        remote_vip, ft
-                                    );
-                                    last_warn_at = Some(Instant::now());
+                                    continue;
                                 }
+                                warn!("[Mesh {}] Direct UDP recv error: {}", remote_vip, e);
+                                break;
                             }
-                            DecodeE2eeResult::AuthFailed => {
-                                if last_warn_at
-                                    .map(|t| t.elapsed() >= Duration::from_secs(5))
-                                    .unwrap_or(true)
-                                {
-                                    warn!(
-                                        "[Mesh {}] ChaCha20-Poly1305 解密认证失败，请检查两端房间号与密码是否完全一致!",
-                                        remote_vip
-                                    );
-                                    last_warn_at = Some(Instant::now());
-                                }
-                            }
-                            DecodeE2eeResult::Invalid => {}
-                        },
-                        Err(e) => {
-                            if e.kind() == std::io::ErrorKind::ConnectionReset
-                                || e.raw_os_error() == Some(10054)
-                            {
-                                continue;
-                            }
-                            warn!("[Mesh {}] Direct UDP recv error: {}", remote_vip, e);
-                            break;
                         }
                     }
+                    attempt = 0;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
                 }
-            }
-            Err(e) => {
-                if enable_relay {
-                    warn!(
-                        "[Mesh {}] 直连打洞未命中 ({})，保持 WSS 中继互通",
-                        remote_vip, e
-                    );
-                } else {
-                    warn!(
-                        "[Mesh {}] 直连打洞未命中 ({})，且中继默认已关闭",
-                        remote_vip, e
-                    );
-                    if let Some(st) = peers.write().await.get_mut(&remote_vip) {
-                        st.route = PeerRoute::Failed("直连打洞未命中(中继已关)".to_string());
+                Err(e) => {
+                    let backoff = match attempt {
+                        1 => 8,
+                        2 => 15,
+                        _ => 25,
+                    };
+                    if enable_relay {
+                        warn!(
+                            "[Mesh {}] 第 {} 轮直连打洞未命中 ({})，保持 WSS 中继并在 {}s 后重试",
+                            remote_vip, attempt, e, backoff
+                        );
+                    } else {
+                        warn!(
+                            "[Mesh {}] 第 {} 轮直连打洞未命中 ({})，{}s 后自动重新打洞",
+                            remote_vip, attempt, e, backoff
+                        );
+                        if let Some(st) = peers.write().await.get_mut(&remote_vip) {
+                            st.route = PeerRoute::Failed(format!(
+                                "第{}轮未命中({}s后自动重试)",
+                                attempt, backoff
+                            ));
+                        }
+                        sync_peers_to_app_state(&peers, &app_state).await;
                     }
-                    sync_peers_to_app_state(&peers, &app_state).await;
+                    // Wait for backoff or wake immediately when peer initiates a new round
+                    let _ = timeout(Duration::from_secs(backoff), sig_rx.recv()).await;
                 }
             }
         }
