@@ -144,6 +144,23 @@ pub enum SignalMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
+    /// Client polls authoritative online peer roster every 5 seconds.
+    SyncPeers {},
+    /// Server pushes authoritative full room roster for room-wide eviction sync.
+    PeersSync {
+        #[serde(default)]
+        peers: Vec<PeerSummary>,
+    },
+    /// Broadcast this peer's currently DIRECT-connected virtual IPs so others can route 2-hop (A->B->C).
+    DirectNeighbors {
+        virtual_ip: String,
+        #[serde(default)]
+        direct_ips: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
 }
 
 /// Wire frame types carried over UDP (and over WSS binary relay).
@@ -165,6 +182,10 @@ pub enum FrameType {
     Ping = 0x10,
     /// Keepalive / RTT pong (8-byte timestamp_us BE)
     Pong = 0x11,
+    /// Multi-hop Mesh Ping (src_vip:4B + dst_vip:4B + ts_us:8B)
+    MeshPing = 0x16,
+    /// Multi-hop Mesh Pong (src_vip:4B + dst_vip:4B + ts_us:8B)
+    MeshPong = 0x17,
     /// Chat / text message payload
     Chat = 0x20,
     /// Transparent UDP forward packet
@@ -187,6 +208,8 @@ impl TryFrom<u8> for FrameType {
             0x03 => Ok(Self::PunchAck),
             0x10 => Ok(Self::Ping),
             0x11 => Ok(Self::Pong),
+            0x16 => Ok(Self::MeshPing),
+            0x17 => Ok(Self::MeshPong),
             0x20 => Ok(Self::Chat),
             0x30 => Ok(Self::UdpData),
             0x40 => Ok(Self::TcpOpen),

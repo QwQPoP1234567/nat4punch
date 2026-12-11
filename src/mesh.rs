@@ -14,7 +14,7 @@ use crate::stun::{build_nat_profile, merge_nat_samples, stun_query};
 use crate::tun_dev::open_tun_device;
 use crate::tunnel::connect_signal_ws;
 use anyhow::{anyhow, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -67,6 +67,39 @@ struct PeerState {
 
 type PeerTable = Arc<RwLock<HashMap<Ipv4Addr, PeerState>>>;
 type PeerIdIndex = Arc<RwLock<HashMap<String, Ipv4Addr>>>;
+/// Maps each remote peer's virtual IP -> set of virtual IPs it currently has a DIRECT UDP link to.
+type NeighborMap = Arc<RwLock<HashMap<Ipv4Addr, HashSet<Ipv4Addr>>>>;
+
+fn preset_cn_label(cfg: &PunchConfig) -> &'static str {
+    if cfg.birthday_sockets >= 1024 {
+        "极限狂暴"
+    } else if cfg.birthday_sockets <= 256 {
+        "温和"
+    } else {
+        "激进"
+    }
+}
+
+/// Find the lowest-RTT DIRECT-connected peer `via` that reports a DIRECT link to `dst_ip` (2-hop Mesh routing A->B->C).
+fn find_best_via_hop(
+    peers: &HashMap<Ipv4Addr, PeerState>,
+    neighbors: &HashMap<Ipv4Addr, HashSet<Ipv4Addr>>,
+    dst_ip: Ipv4Addr,
+) -> Option<Ipv4Addr> {
+    let mut best: Option<(Ipv4Addr, f64)> = None;
+    for (&cand_ip, st) in peers {
+        if cand_ip == dst_ip || !matches!(st.route, PeerRoute::DirectUdp { .. }) {
+            continue;
+        }
+        if neighbors.get(&cand_ip).map(|s| s.contains(&dst_ip)).unwrap_or(false) {
+            let rtt = st.rtt_ms.unwrap_or(999.0);
+            if best.map(|(_, b)| rtt < b).unwrap_or(true) {
+                best = Some((cand_ip, rtt));
+            }
+        }
+    }
+    best.map(|(ip, _)| ip)
+}
 
 fn now_us() -> u64 {
     SystemTime::now()
@@ -91,20 +124,36 @@ fn pair_session_id(a: &str, b: &str) -> u64 {
 
 /// Run the multi-peer Mesh VPN with Wintun virtual adapter and ChaCha20-Poly1305 E2EE.
 pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
-    let my_peer_id = format!("{:08x}", rand::random::<u32>());
+    let my_peer_id = opts.app_state.get_or_init_device_id().await;
     let cipher = E2eeCipher::from_room_secret(&opts.room, &opts.password);
 
-    let base_url = match &opts.requested_ip {
-        Some(ip) if !ip.trim().is_empty() => {
-            let sep = if opts.signal.contains('?') { '&' } else { '?' };
-            format!("{}{}ip={}", opts.signal, sep, ip.trim())
+    // Prefer explicit requested_ip; otherwise reuse persisted fixed IP from nat4punch_config.json
+    let effective_req_ip = match &opts.requested_ip {
+        Some(ip) if !ip.trim().is_empty() => Some(ip.trim().to_string()),
+        _ => {
+            let saved = opts.app_state.get_saved_config().await;
+            if !saved.ip.trim().is_empty() {
+                Some(saved.ip.trim().to_string())
+            } else {
+                None
+            }
         }
-        _ => opts.signal.clone(),
+    };
+
+    let base_url = match &effective_req_ip {
+        Some(ip) => {
+            let sep = if opts.signal.contains('?') { '&' } else { '?' };
+            format!("{}{}ip={}", opts.signal, sep, ip)
+        }
+        None => opts.signal.clone(),
     };
 
     info!(
-        "Step 1/3: Connecting to Mesh room '{}' (E2EE=ChaCha20-Poly1305, relay={}) as peer {}...",
-        opts.room, opts.enable_relay, my_peer_id
+        "Step 1/3: Connecting to Mesh room '{}' (E2EE=ChaCha20-Poly1305, relay={}, mode={}) as fixed peer {}...",
+        opts.room,
+        opts.enable_relay,
+        preset_cn_label(&opts.punch_cfg),
+        my_peer_id
     );
     let (ws_tx, mut text_rx, mut bin_rx) =
         connect_signal_ws(&base_url, &opts.room, &opts.password, &my_peer_id).await?;
@@ -124,9 +173,11 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
             let vip_str = virtual_ip
                 .ok_or_else(|| anyhow!("Server did not assign virtual_ip (is Worker upgraded?)"))?;
             let vip: Ipv4Addr = vip_str.parse()?;
+            // Persist fixed virtual IP so this device keeps the exact same IP across restarts
+            opts.app_state.remember_assigned_ip(&vip.to_string()).await;
             info!(
-                "Joined Mesh room '{}' | Assigned Virtual IP: {}/24 | Online peers: {}",
-                opts.room, vip, peers_in_room
+                "Joined Mesh room '{}' | Fixed Device ID: {} | Fixed Virtual IP: {}/24 | Online peers: {}",
+                opts.room, my_peer_id, vip, peers_in_room
             );
             break (vip, peers);
         }
@@ -161,6 +212,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
 
     let peers: PeerTable = Arc::new(RwLock::new(HashMap::new()));
     let id_to_ip: PeerIdIndex = Arc::new(RwLock::new(HashMap::new()));
+    let neighbor_map: NeighborMap = Arc::new(RwLock::new(HashMap::new()));
     let peer_tasks: Arc<Mutex<HashMap<String, JoinHandle<()>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
@@ -173,10 +225,12 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
             if p.peer_id != my_peer_id {
                 register_and_punch_peer(
                     my_peer_id.clone(),
+                    my_virtual_ip,
                     p.peer_id,
                     vip,
                     peers.clone(),
                     id_to_ip.clone(),
+                    neighbor_map.clone(),
                     peer_tasks.clone(),
                     ws_tx.clone(),
                     tun.tx_to_os.clone(),
@@ -191,8 +245,9 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
         }
     }
 
-    // Task A: Outbound OS TUN -> E2EE Direct UDP (or WSS Relay if explicitly enabled)
+    // Task A: Outbound OS TUN -> E2EE Direct UDP, or 2-Hop P2P Mesh via neighbor B (A->B->C), or WSS Relay
     let peers_out = peers.clone();
+    let neighbors_out = neighbor_map.clone();
     let ws_tx_out = ws_tx.clone();
     let cipher_out = cipher.clone();
     let enable_relay = opts.enable_relay;
@@ -217,7 +272,21 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                     send_ip_packet(state, &ip_pkt, &cipher_out, &ws_tx_out, enable_relay).await;
                 }
             } else if let Some(state) = guard.get(&dst_ip) {
-                send_ip_packet(state, &ip_pkt, &cipher_out, &ws_tx_out, enable_relay).await;
+                if matches!(state.route, PeerRoute::DirectUdp { .. }) {
+                    send_ip_packet(state, &ip_pkt, &cipher_out, &ws_tx_out, enable_relay).await;
+                } else {
+                    // Try 2-hop P2P Mesh forwarding: A -> B (direct) -> C (direct from B)
+                    let nb_guard = neighbors_out.read().await;
+                    if let Some(via_ip) = find_best_via_hop(&guard, &nb_guard, dst_ip) {
+                        if let Some(via_state) = guard.get(&via_ip) {
+                            send_ip_packet(via_state, &ip_pkt, &cipher_out, &ws_tx_out, false)
+                                .await;
+                            continue;
+                        }
+                    }
+                    drop(nb_guard);
+                    send_ip_packet(state, &ip_pkt, &cipher_out, &ws_tx_out, enable_relay).await;
+                }
             }
         }
     });
@@ -245,8 +314,12 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
         }
     });
 
-    // Task C: 5-second Ping RTT/loss probe + live Web UI AppState sync
+    // Task C: Every 5s — poll server authoritative peer roster, broadcast direct neighbors,
+    // send 5s Direct Ping + 2-Hop MeshPing, and sync live Web UI AppState
     let peers_status = peers.clone();
+    let neighbors_status = neighbor_map.clone();
+    let ws_tx_status = ws_tx.clone();
+    let my_peer_id_status = my_peer_id.clone();
     let app_state_sync = opts.app_state.clone();
     let cipher_ping = cipher.clone();
     let status_handle = tokio::spawn(async move {
@@ -256,52 +329,105 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
             ping_tick.tick().await;
             tick_count += 1;
 
+            // 1. Poll authoritative room peer list every 5 seconds for room-wide eviction sync
+            if let Ok(json) = serde_json::to_string(&SignalMsg::SyncPeers {}) {
+                let _ = ws_tx_status.send(Message::Text(json));
+            }
+
+            // 2. Broadcast our current DIRECT neighbors so other peers can route 2-hop (A->B->C)
+            broadcast_direct_neighbors(
+                &peers_status,
+                &ws_tx_status,
+                &my_peer_id_status,
+                my_virtual_ip,
+                None,
+            )
+            .await;
+
             let now = Instant::now();
             let ts_bytes = now_us().to_be_bytes();
 
+            // 3. Send 5s Ping to DIRECT peers and 2-hop MeshPing to indirect peers reachable via B
+            let mut hop_pings: Vec<(Ipv4Addr, Ipv4Addr)> = Vec::new();
             {
                 let mut guard = peers_status.write().await;
-                for state in guard.values_mut() {
+                let nb_guard = neighbors_status.read().await;
+                let peer_ips: Vec<Ipv4Addr> = guard.keys().copied().collect();
+                for vip in peer_ips {
                     let mut stale = false;
-                    if let PeerRoute::DirectUdp {
-                        socket,
-                        peer_addr,
-                        last_seen,
-                        ..
-                    } = &state.route
-                    {
-                        if now.duration_since(*last_seen) > Duration::from_secs(25) {
-                            stale = true;
-                        } else {
-                            let pkt = encode_encrypted_frame(
-                                &cipher_ping,
-                                FrameType::Ping,
-                                state.session_id,
-                                &ts_bytes,
+                    let mut is_direct = false;
+                    if let Some(state) = guard.get_mut(&vip) {
+                        if let PeerRoute::DirectUdp {
+                            socket,
+                            peer_addr,
+                            last_seen,
+                            ..
+                        } = &state.route
+                        {
+                            is_direct = true;
+                            if now.duration_since(*last_seen) > Duration::from_secs(25) {
+                                stale = true;
+                            } else {
+                                let pkt = encode_encrypted_frame(
+                                    &cipher_ping,
+                                    FrameType::Ping,
+                                    state.session_id,
+                                    &ts_bytes,
+                                );
+                                let _ = socket.send_to(&pkt, *peer_addr).await;
+                                state.ping_sent += 1;
+                            }
+                        }
+                        if stale {
+                            warn!(
+                                "Direct link to {} ({}) timed out!",
+                                state.virtual_ip, state.peer_id
                             );
-                            let _ = socket.send_to(&pkt, *peer_addr).await;
-                            state.ping_sent += 1;
+                            state.route = if enable_relay {
+                                PeerRoute::Relay
+                            } else {
+                                PeerRoute::Failed("心跳超时".to_string())
+                            };
+                            state.rtt_ms = None;
+                            is_direct = false;
                         }
                     }
-                    if stale {
-                        warn!(
-                            "Direct link to {} ({}) timed out!",
-                            state.virtual_ip, state.peer_id
-                        );
-                        state.route = if enable_relay {
-                            PeerRoute::Relay
-                        } else {
-                            PeerRoute::Failed("心跳超时".to_string())
-                        };
-                        state.rtt_ms = None;
+                    if !is_direct {
+                        if let Some(via_ip) = find_best_via_hop(&guard, &nb_guard, vip) {
+                            hop_pings.push((vip, via_ip));
+                        }
+                    }
+                }
+                for (dst_vip, via_ip) in hop_pings {
+                    if let Some(via_state) = guard.get(&via_ip) {
+                        if let PeerRoute::DirectUdp {
+                            socket, peer_addr, ..
+                        } = &via_state.route
+                        {
+                            let mut payload = [0u8; 16];
+                            payload[0..4].copy_from_slice(&my_virtual_ip.octets());
+                            payload[4..8].copy_from_slice(&dst_vip.octets());
+                            payload[8..16].copy_from_slice(&ts_bytes);
+                            let pkt = encode_encrypted_frame(
+                                &cipher_ping,
+                                FrameType::MeshPing,
+                                via_state.session_id,
+                                &payload,
+                            );
+                            let _ = socket.send_to(&pkt, *peer_addr).await;
+                            if let Some(dst_st) = guard.get_mut(&dst_vip) {
+                                dst_st.ping_sent += 1;
+                            }
+                        }
                     }
                 }
             }
 
-            sync_peers_to_app_state(&peers_status, &app_state_sync).await;
+            sync_peers_to_app_state(&peers_status, &neighbors_status, &app_state_sync).await;
 
             if tick_count % 3 == 0 {
                 let guard = peers_status.read().await;
+                let nb_guard = neighbors_status.read().await;
                 if guard.is_empty() {
                     info!("[Mesh] 本机 {} | 房间内暂无其他在线节点，等待加入...", my_virtual_ip);
                 } else {
@@ -309,7 +435,17 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                     let mut list: Vec<&PeerState> = guard.values().collect();
                     list.sort_by_key(|p| p.virtual_ip);
                     for p in list {
-                        let (mode_str, detail) = route_display(&p.route);
+                        let (mode_str, detail) =
+                            if !matches!(p.route, PeerRoute::DirectUdp { .. }) {
+                                if let Some(via) = find_best_via_hop(&guard, &nb_guard, p.virtual_ip)
+                                {
+                                    ("HOP", format!("P2P 多跳转发 (经由 {})", via))
+                                } else {
+                                    route_display(&p.route)
+                                }
+                            } else {
+                                route_display(&p.route)
+                            };
                         let rtt = p
                             .rtt_ms
                             .map(|ms| format!("{:.1} ms", ms))
@@ -388,10 +524,12 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                         .await;
                         register_and_punch_peer(
                             my_peer_id.clone(),
+                            my_virtual_ip,
                             peer_id,
                             vip,
                             peers.clone(),
                             id_to_ip.clone(),
+                            neighbor_map.clone(),
                             peer_tasks.clone(),
                             ws_tx.clone(),
                             tun.tx_to_os.clone(),
@@ -402,7 +540,15 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                             opts.app_state.clone(),
                         )
                         .await;
-                        sync_peers_to_app_state(&peers, &opts.app_state).await;
+                        broadcast_direct_neighbors(
+                            &peers,
+                            &ws_tx,
+                            &my_peer_id,
+                            my_virtual_ip,
+                            None,
+                        )
+                        .await;
+                        sync_peers_to_app_state(&peers, &neighbor_map, &opts.app_state).await;
                     }
                 }
             }
@@ -413,8 +559,89 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                 opts.app_state.remove_remote_forwards(&peer_id).await;
                 if let Some(vip) = id_to_ip.write().await.remove(&peer_id) {
                     peers.write().await.remove(&vip);
+                    neighbor_map.write().await.remove(&vip);
                     info!("Peer '{}' ({}) left the Mesh room (punch task aborted)", peer_id, vip);
-                    sync_peers_to_app_state(&peers, &opts.app_state).await;
+                    sync_peers_to_app_state(&peers, &neighbor_map, &opts.app_state).await;
+                }
+            }
+            SignalMsg::PeersSync {
+                peers: auth_peers,
+            } => {
+                // Full room-wide reconciliation every 5s: evict any local ghost peer not on server,
+                // and spawn punch for any online peer we somehow missed!
+                let auth_ids: HashSet<String> =
+                    auth_peers.iter().map(|p| p.peer_id.clone()).collect();
+                let stale_local: Vec<String> = {
+                    let guard = id_to_ip.read().await;
+                    guard
+                        .keys()
+                        .filter(|pid| !auth_ids.contains(*pid))
+                        .cloned()
+                        .collect()
+                };
+                let mut changed = false;
+                for pid in stale_local {
+                    if let Some(h) = peer_tasks.lock().await.remove(&pid) {
+                        h.abort();
+                    }
+                    opts.app_state.remove_remote_forwards(&pid).await;
+                    if let Some(vip) = id_to_ip.write().await.remove(&pid) {
+                        peers.write().await.remove(&vip);
+                        neighbor_map.write().await.remove(&vip);
+                        info!(
+                            "[Mesh 5s全量同步] 节点 '{}' ({}) 已不在服务端在线列表，已同步踢出",
+                            pid, vip
+                        );
+                        changed = true;
+                    }
+                }
+                for p in auth_peers {
+                    if p.peer_id == my_peer_id {
+                        continue;
+                    }
+                    if let Ok(vip) = p.virtual_ip.parse::<Ipv4Addr>() {
+                        let already = id_to_ip.read().await.contains_key(&p.peer_id);
+                        if !already {
+                            register_and_punch_peer(
+                                my_peer_id.clone(),
+                                my_virtual_ip,
+                                p.peer_id,
+                                vip,
+                                peers.clone(),
+                                id_to_ip.clone(),
+                                neighbor_map.clone(),
+                                peer_tasks.clone(),
+                                ws_tx.clone(),
+                                tun.tx_to_os.clone(),
+                                cipher.clone(),
+                                opts.stun_servers.clone(),
+                                opts.punch_cfg.clone(),
+                                opts.enable_relay,
+                                opts.app_state.clone(),
+                            )
+                            .await;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    sync_peers_to_app_state(&peers, &neighbor_map, &opts.app_state).await;
+                }
+            }
+            SignalMsg::DirectNeighbors {
+                virtual_ip,
+                direct_ips,
+                from,
+                ..
+            } => {
+                if from.as_deref() != Some(my_peer_id.as_str()) {
+                    if let Ok(src_vip) = virtual_ip.parse::<Ipv4Addr>() {
+                        let set: HashSet<Ipv4Addr> = direct_ips
+                            .into_iter()
+                            .filter_map(|s| s.parse::<Ipv4Addr>().ok())
+                            .collect();
+                        neighbor_map.write().await.insert(src_vip, set);
+                    }
                 }
             }
             SignalMsg::ForwardsSync {
@@ -493,6 +720,32 @@ async fn broadcast_local_forwards(
     }
 }
 
+async fn broadcast_direct_neighbors(
+    peers: &PeerTable,
+    ws_tx: &mpsc::UnboundedSender<Message>,
+    my_peer_id: &str,
+    my_virtual_ip: Ipv4Addr,
+    to: Option<String>,
+) {
+    let direct_ips: Vec<String> = {
+        let guard = peers.read().await;
+        guard
+            .values()
+            .filter(|st| matches!(st.route, PeerRoute::DirectUdp { .. }))
+            .map(|st| st.virtual_ip.to_string())
+            .collect()
+    };
+    let msg = SignalMsg::DirectNeighbors {
+        virtual_ip: my_virtual_ip.to_string(),
+        direct_ips,
+        to,
+        from: Some(my_peer_id.to_string()),
+    };
+    if let Ok(json) = serde_json::to_string(&msg) {
+        let _ = ws_tx.send(Message::Text(json));
+    }
+}
+
 fn route_display(route: &PeerRoute) -> (&'static str, String) {
     match route {
         PeerRoute::DirectUdp {
@@ -501,13 +754,18 @@ fn route_display(route: &PeerRoute) -> (&'static str, String) {
             ..
         } => ("DIRECT", format!("{} -> {}", strategy, peer_addr)),
         PeerRoute::Relay => ("RELAY", "Cloudflare Worker WSS".to_string()),
-        PeerRoute::Punching => ("PUNCHING", "正在执行 NAT4 激进打洞...".to_string()),
+        PeerRoute::Punching => ("PUNCHING", "正在执行 NAT4 打洞...".to_string()),
         PeerRoute::Failed(reason) => ("FAILED", reason.clone()),
     }
 }
 
-async fn sync_peers_to_app_state(peers: &PeerTable, app_state: &Arc<AppState>) {
+async fn sync_peers_to_app_state(
+    peers: &PeerTable,
+    neighbor_map: &NeighborMap,
+    app_state: &Arc<AppState>,
+) {
     let guard = peers.read().await;
+    let nb_guard = neighbor_map.read().await;
     let mut snaps: Vec<PeerSnapshot> = guard
         .values()
         .map(|p| {
@@ -517,17 +775,32 @@ async fn sync_peers_to_app_state(peers: &PeerTable, app_state: &Arc<AppState>) {
                     strategy,
                     ..
                 } => ("DIRECT".to_string(), strategy.clone(), peer_addr.to_string()),
-                PeerRoute::Relay => (
-                    "RELAY".to_string(),
-                    "WSS-Relay".to_string(),
-                    "Worker".to_string(),
-                ),
-                PeerRoute::Punching => (
-                    "PUNCHING".to_string(),
-                    "NAT4 Punching".to_string(),
-                    "-".to_string(),
-                ),
-                PeerRoute::Failed(reason) => ("FAILED".to_string(), reason.clone(), "-".to_string()),
+                other => {
+                    if let Some(via_ip) = find_best_via_hop(&guard, &nb_guard, p.virtual_ip) {
+                        (
+                            "HOP".to_string(),
+                            "P2P-MultiHop".to_string(),
+                            format!("经由 {}", via_ip),
+                        )
+                    } else {
+                        match other {
+                            PeerRoute::Relay => (
+                                "RELAY".to_string(),
+                                "WSS-Relay".to_string(),
+                                "Worker".to_string(),
+                            ),
+                            PeerRoute::Punching => (
+                                "PUNCHING".to_string(),
+                                "NAT4 Punching".to_string(),
+                                "-".to_string(),
+                            ),
+                            PeerRoute::Failed(reason) => {
+                                ("FAILED".to_string(), reason.clone(), "-".to_string())
+                            }
+                            PeerRoute::DirectUdp { .. } => unreachable!(),
+                        }
+                    }
+                }
             };
             let loss_pct = if p.ping_sent > 0 {
                 let lost = p.ping_sent.saturating_sub(p.ping_recv);
@@ -578,10 +851,12 @@ async fn send_ip_packet(
 #[allow(clippy::too_many_arguments)]
 async fn register_and_punch_peer(
     my_peer_id: String,
+    my_virtual_ip: Ipv4Addr,
     remote_peer_id: String,
     remote_vip: Ipv4Addr,
     peers: PeerTable,
     id_to_ip: PeerIdIndex,
+    neighbor_map: NeighborMap,
     peer_tasks: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     ws_tx: mpsc::UnboundedSender<Message>,
     tx_to_os: mpsc::UnboundedSender<Vec<u8>>,
@@ -623,8 +898,10 @@ async fn register_and_punch_peer(
     }
 
     info!(
-        "[Mesh] 新节点上线: {} (peer={}) -> 开始激进 NAT4 打洞...",
-        remote_vip, remote_peer_id
+        "[Mesh] 新节点上线: {} (peer={}) -> 开始{}模式 NAT4 打洞...",
+        remote_vip,
+        remote_peer_id,
+        preset_cn_label(&punch_cfg)
     );
 
     let remote_peer_id_key = remote_peer_id.clone();
@@ -650,7 +927,7 @@ async fn register_and_punch_peer(
                         st.route = PeerRoute::Punching;
                     }
                 }
-                sync_peers_to_app_state(&peers, &app_state).await;
+                sync_peers_to_app_state(&peers, &neighbor_map, &app_state).await;
             }
 
             // Drain any stale signaling messages from a previous attempt
@@ -721,8 +998,9 @@ async fn register_and_punch_peer(
                     app_state.remove_remote_forwards(&remote_peer_id).await;
                     id_to_ip.write().await.remove(&remote_peer_id);
                     peers.write().await.remove(&remote_vip);
+                    neighbor_map.write().await.remove(&remote_vip);
                     peer_tasks_for_cleanup.lock().await.remove(&remote_peer_id);
-                    sync_peers_to_app_state(&peers, &app_state).await;
+                    sync_peers_to_app_state(&peers, &neighbor_map, &app_state).await;
                     return;
                 }
             };
@@ -786,8 +1064,9 @@ async fn register_and_punch_peer(
                     app_state.remove_remote_forwards(&remote_peer_id).await;
                     id_to_ip.write().await.remove(&remote_peer_id);
                     peers.write().await.remove(&remote_vip);
+                    neighbor_map.write().await.remove(&remote_vip);
                     peer_tasks_for_cleanup.lock().await.remove(&remote_peer_id);
-                    sync_peers_to_app_state(&peers, &app_state).await;
+                    sync_peers_to_app_state(&peers, &neighbor_map, &app_state).await;
                     return;
                 }
             }
@@ -846,9 +1125,17 @@ async fn register_and_punch_peer(
                             return;
                         }
                     }
-                    sync_peers_to_app_state(&peers, &app_state).await;
+                    sync_peers_to_app_state(&peers, &neighbor_map, &app_state).await;
+                    broadcast_direct_neighbors(
+                        &peers,
+                        &ws_tx,
+                        &my_peer_id,
+                        my_virtual_ip,
+                        None,
+                    )
+                    .await;
 
-                    // Dedicated E2EE Direct UDP reader -> OS TUN
+                    // Dedicated E2EE Direct UDP reader -> OS TUN + 2-Hop P2P Mesh forwarding (A->B->C)
                     let mut buf = vec![0u8; 65536];
                     let mut last_warn_at: Option<Instant> = None;
                     loop {
@@ -875,7 +1162,52 @@ async fn register_and_punch_peer(
                                     match ft {
                                         FrameType::IpPacket => {
                                             if payload.len() >= 20 && (payload[0] >> 4) == 4 {
-                                                let _ = tx_to_os.send(payload);
+                                                let dst_ip = Ipv4Addr::new(
+                                                    payload[16],
+                                                    payload[17],
+                                                    payload[18],
+                                                    payload[19],
+                                                );
+                                                let is_bcast = dst_ip.octets()[3] == 255
+                                                    || (dst_ip.octets()[0] >= 224
+                                                        && dst_ip.octets()[0] <= 239);
+                                                if dst_ip == my_virtual_ip || is_bcast {
+                                                    let _ = tx_to_os.send(payload);
+                                                } else {
+                                                    // 2-Hop P2P Mesh forwarding: forward ONLY to a DIRECT neighbor (loop-free!)
+                                                    let fwd_target = {
+                                                        let guard = peers.read().await;
+                                                        guard.get(&dst_ip).and_then(|dst_st| {
+                                                            if let PeerRoute::DirectUdp {
+                                                                socket,
+                                                                peer_addr,
+                                                                ..
+                                                            } = &dst_st.route
+                                                            {
+                                                                Some((
+                                                                    socket.clone(),
+                                                                    *peer_addr,
+                                                                    dst_st.session_id,
+                                                                ))
+                                                            } else {
+                                                                None
+                                                            }
+                                                        })
+                                                    };
+                                                    if let Some((fwd_sock, fwd_addr, fwd_sid)) =
+                                                        fwd_target
+                                                    {
+                                                        let fwd_frame = encode_encrypted_frame(
+                                                            &cipher,
+                                                            FrameType::IpPacket,
+                                                            fwd_sid,
+                                                            &payload,
+                                                        );
+                                                        let _ = fwd_sock
+                                                            .send_to(&fwd_frame, fwd_addr)
+                                                            .await;
+                                                    }
+                                                }
                                                 if let Some(st) =
                                                     peers.write().await.get_mut(&remote_vip)
                                                 {
@@ -884,6 +1216,124 @@ async fn register_and_punch_peer(
                                                     } = &mut st.route
                                                     {
                                                         *last_seen = Instant::now();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        FrameType::MeshPing => {
+                                            if payload.len() == 16 {
+                                                let dst_vip = Ipv4Addr::new(
+                                                    payload[4],
+                                                    payload[5],
+                                                    payload[6],
+                                                    payload[7],
+                                                );
+                                                if dst_vip == my_virtual_ip {
+                                                    // Destination reached! Send MeshPong back via the hop we received it from
+                                                    let pong = encode_encrypted_frame(
+                                                        &cipher,
+                                                        FrameType::MeshPong,
+                                                        session_id,
+                                                        &payload,
+                                                    );
+                                                    let _ =
+                                                        direct_sock.send_to(&pong, direct_addr).await;
+                                                } else {
+                                                    // Relay 1 hop to DIRECT destination
+                                                    let fwd_target = {
+                                                        let guard = peers.read().await;
+                                                        guard.get(&dst_vip).and_then(|dst_st| {
+                                                            if let PeerRoute::DirectUdp {
+                                                                socket,
+                                                                peer_addr,
+                                                                ..
+                                                            } = &dst_st.route
+                                                            {
+                                                                Some((
+                                                                    socket.clone(),
+                                                                    *peer_addr,
+                                                                    dst_st.session_id,
+                                                                ))
+                                                            } else {
+                                                                None
+                                                            }
+                                                        })
+                                                    };
+                                                    if let Some((fwd_sock, fwd_addr, fwd_sid)) =
+                                                        fwd_target
+                                                    {
+                                                        let fwd_pkt = encode_encrypted_frame(
+                                                            &cipher,
+                                                            FrameType::MeshPing,
+                                                            fwd_sid,
+                                                            &payload,
+                                                        );
+                                                        let _ = fwd_sock
+                                                            .send_to(&fwd_pkt, fwd_addr)
+                                                            .await;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        FrameType::MeshPong => {
+                                            if payload.len() == 16 {
+                                                let src_vip = Ipv4Addr::new(
+                                                    payload[0],
+                                                    payload[1],
+                                                    payload[2],
+                                                    payload[3],
+                                                );
+                                                let dst_vip = Ipv4Addr::new(
+                                                    payload[4],
+                                                    payload[5],
+                                                    payload[6],
+                                                    payload[7],
+                                                );
+                                                if src_vip == my_virtual_ip {
+                                                    let sent = u64::from_be_bytes(
+                                                        payload[8..16].try_into().unwrap(),
+                                                    );
+                                                    let rtt = now_us().saturating_sub(sent) as f64
+                                                        / 1000.0;
+                                                    if let Some(st) =
+                                                        peers.write().await.get_mut(&dst_vip)
+                                                    {
+                                                        st.rtt_ms = Some(rtt);
+                                                        st.ping_recv += 1;
+                                                    }
+                                                } else {
+                                                    // Forward MeshPong back to DIRECT origin peer
+                                                    let fwd_target = {
+                                                        let guard = peers.read().await;
+                                                        guard.get(&src_vip).and_then(|src_st| {
+                                                            if let PeerRoute::DirectUdp {
+                                                                socket,
+                                                                peer_addr,
+                                                                ..
+                                                            } = &src_st.route
+                                                            {
+                                                                Some((
+                                                                    socket.clone(),
+                                                                    *peer_addr,
+                                                                    src_st.session_id,
+                                                                ))
+                                                            } else {
+                                                                None
+                                                            }
+                                                        })
+                                                    };
+                                                    if let Some((fwd_sock, fwd_addr, fwd_sid)) =
+                                                        fwd_target
+                                                    {
+                                                        let fwd_pkt = encode_encrypted_frame(
+                                                            &cipher,
+                                                            FrameType::MeshPong,
+                                                            fwd_sid,
+                                                            &payload,
+                                                        );
+                                                        let _ = fwd_sock
+                                                            .send_to(&fwd_pkt, fwd_addr)
+                                                            .await;
                                                     }
                                                 }
                                             }
@@ -997,7 +1447,7 @@ async fn register_and_punch_peer(
                                 attempt, backoff
                             ));
                         }
-                        sync_peers_to_app_state(&peers, &app_state).await;
+                        sync_peers_to_app_state(&peers, &neighbor_map, &app_state).await;
                     }
                     // Wait for backoff or wake immediately when peer initiates a new round
                     let _ = timeout(Duration::from_secs(backoff), sig_rx.recv()).await;

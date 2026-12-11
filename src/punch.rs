@@ -84,8 +84,16 @@ pub async fn punch_hole(
     remote_profile: &NatProfile,
     cfg: &PunchConfig,
 ) -> Result<PunchSuccess> {
+    let mode_tag = if cfg.birthday_sockets >= 1024 {
+        "EXTREME"
+    } else if cfg.birthday_sockets <= 256 {
+        "MILD"
+    } else {
+        "AGGRESSIVE"
+    };
     info!(
-        "Starting AGGRESSIVE P2P punch: local={:?} vs remote={:?} (sockets={}, waves={}, fanout={}, predict=±{})",
+        "Starting {} P2P punch: local={:?} vs remote={:?} (sockets={}, waves={}, fanout={}, predict=±{})",
+        mode_tag,
         local_profile.nat_type,
         remote_profile.nat_type,
         cfg.birthday_sockets,

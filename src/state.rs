@@ -28,6 +28,8 @@ pub struct SavedForward {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedConfig {
+    #[serde(default)]
+    pub device_id: String,
     pub room: String,
     #[serde(default)]
     pub password: String,
@@ -50,9 +52,14 @@ fn default_preset_str() -> String {
     "aggressive".to_string()
 }
 
+fn generate_device_id() -> String {
+    format!("{:08x}", rand::random::<u32>())
+}
+
 impl SavedConfig {
     pub fn default_with_signal(default_signal: &str) -> Self {
         Self {
+            device_id: generate_device_id(),
             room: "mynet".to_string(),
             password: String::new(),
             ip: String::new(),
@@ -81,11 +88,17 @@ fn config_file_path() -> PathBuf {
 fn load_saved_config(default_signal: &str) -> SavedConfig {
     let path = config_file_path();
     if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(cfg) = serde_json::from_str::<SavedConfig>(&raw) {
+        if let Ok(mut cfg) = serde_json::from_str::<SavedConfig>(&raw) {
+            if cfg.device_id.trim().is_empty() {
+                cfg.device_id = generate_device_id();
+                persist_saved_config(&cfg);
+            }
             return cfg;
         }
     }
-    SavedConfig::default_with_signal(default_signal)
+    let cfg = SavedConfig::default_with_signal(default_signal);
+    persist_saved_config(&cfg);
+    cfg
 }
 
 fn persist_saved_config(cfg: &SavedConfig) {
@@ -277,6 +290,25 @@ impl AppState {
 
     pub async fn get_saved_config(&self) -> SavedConfig {
         self.saved_config.read().await.clone()
+    }
+
+    /// Return this device's persistent fixed peer ID (generating & saving once on first run).
+    pub async fn get_or_init_device_id(&self) -> String {
+        let mut cfg = self.saved_config.write().await;
+        if cfg.device_id.trim().is_empty() {
+            cfg.device_id = generate_device_id();
+            persist_saved_config(&cfg);
+        }
+        cfg.device_id.clone()
+    }
+
+    /// Persist the virtual IP assigned by the server so this device keeps the exact same IP across restarts.
+    pub async fn remember_assigned_ip(&self, assigned_ip: &str) {
+        let mut cfg = self.saved_config.write().await;
+        if cfg.ip.trim().is_empty() || cfg.ip.trim() != assigned_ip {
+            cfg.ip = assigned_ip.to_string();
+            persist_saved_config(&cfg);
+        }
     }
 
     pub async fn save_vpn_config(

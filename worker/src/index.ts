@@ -86,9 +86,38 @@ export class PunchRoom implements DurableObject {
     this.state = state;
   }
 
+  private buildRoster(sockets: WebSocket[]): Array<{ peer_id: string; role: string; virtual_ip: string }> {
+    const list: Array<{ peer_id: string; role: string; virtual_ip: string }> = [];
+    for (const ws of sockets) {
+      const att = ws.deserializeAttachment() as PeerAttachment | null;
+      if (att) {
+        list.push({
+          peer_id: att.peerId,
+          role: att.role,
+          virtual_ip: att.virtualIp,
+        });
+      }
+    }
+    return list;
+  }
+
+  private broadcastRoster(sockets: WebSocket[]): void {
+    const msg = JSON.stringify({
+      type: "peers_sync",
+      peers: this.buildRoster(sockets),
+    });
+    for (const peer of sockets) {
+      try {
+        peer.send(msg);
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
   /**
-   * Close and broadcast `peer_left` for any WebSocket that has missed keepalives
-   * for > PEER_STALE_TIMEOUT_MS (e.g. abrupt window close / network drop behind proxy).
+   * Close and broadcast `peer_left` + authoritative `peers_sync` for any WebSocket
+   * that has missed keepalives for > PEER_STALE_TIMEOUT_MS.
    */
   private pruneStaleSockets(): WebSocket[] {
     const now = Date.now();
@@ -128,31 +157,73 @@ export class PunchRoom implements DurableObject {
       }
     }
 
+    if (stale.length > 0) {
+      this.broadcastRoster(alive);
+    }
+
     return alive;
   }
 
-  private allocateVirtualIp(existing: WebSocket[], requestedIp: string | null): string {
+  private async allocateVirtualIp(
+    existing: WebSocket[],
+    peerId: string,
+    requestedIp: string | null
+  ): Promise<string> {
     const used = new Set<string>();
     for (const ws of existing) {
       const att = ws.deserializeAttachment() as PeerAttachment | null;
       if (att?.virtualIp) used.add(att.virtualIp);
     }
 
-    // Honor requested 10.66.0.x if valid and unused
-    if (requestedIp && requestedIp.startsWith(SUBNET_PREFIX)) {
-      const last = Number(requestedIp.slice(SUBNET_PREFIX.length));
-      if (Number.isInteger(last) && last >= 1 && last <= 254 && !used.has(requestedIp)) {
-        return requestedIp;
-      }
-    }
+    const leases = (await this.state.storage.get<Record<string, string>>("ip_leases")) ?? {};
+    const validIp = (ip: string | null | undefined): ip is string => {
+      if (!ip || !ip.startsWith(SUBNET_PREFIX)) return false;
+      const last = Number(ip.slice(SUBNET_PREFIX.length));
+      return Number.isInteger(last) && last >= 1 && last <= 254;
+    };
 
-    for (let host = 1; host <= 254; host++) {
-      const candidate = `${SUBNET_PREFIX}${host}`;
-      if (!used.has(candidate)) {
-        return candidate;
+    let chosen: string | null = null;
+    // 1. Honor explicit user-requested IP if valid & not currently used by another online peer
+    if (validIp(requestedIp) && !used.has(requestedIp)) {
+      chosen = requestedIp;
+    }
+    // 2. Otherwise honor this device's persisted fixed IP lease in this room
+    if (!chosen && validIp(leases[peerId]) && !used.has(leases[peerId])) {
+      chosen = leases[peerId];
+    }
+    // 3. Otherwise pick an IP not used online and not reserved by another device's lease
+    if (!chosen) {
+      const reservedByOthers = new Set<string>(
+        Object.entries(leases)
+          .filter(([pid]) => pid !== peerId)
+          .map(([, ip]) => ip)
+      );
+      for (let host = 1; host <= 254; host++) {
+        const candidate = `${SUBNET_PREFIX}${host}`;
+        if (!used.has(candidate) && !reservedByOthers.has(candidate)) {
+          chosen = candidate;
+          break;
+        }
       }
     }
-    return `${SUBNET_PREFIX}254`;
+    // 4. Fallback: reclaim any offline IP if all 254 leases were historically taken
+    if (!chosen) {
+      for (let host = 1; host <= 254; host++) {
+        const candidate = `${SUBNET_PREFIX}${host}`;
+        if (!used.has(candidate)) {
+          chosen = candidate;
+          break;
+        }
+      }
+    }
+    const finalIp = chosen ?? `${SUBNET_PREFIX}254`;
+
+    // Persist fixed peerId -> virtualIp mapping
+    if (leases[peerId] !== finalIp) {
+      leases[peerId] = finalIp;
+      await this.state.storage.put("ip_leases", leases);
+    }
+    return finalIp;
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -160,7 +231,24 @@ export class PunchRoom implements DurableObject {
     const peerId = url.searchParams.get("peer") || crypto.randomUUID().slice(0, 8);
     const requestedIp = url.searchParams.get("ip");
 
-    const existingSockets = this.pruneStaleSockets();
+    let existingSockets = this.pruneStaleSockets();
+
+    // Evict any previous stale socket belonging to the exact same fixed device peerId
+    const keptSockets: WebSocket[] = [];
+    for (const ws of existingSockets) {
+      const att = ws.deserializeAttachment() as PeerAttachment | null;
+      if (att?.peerId === peerId) {
+        try {
+          ws.close(1000, "replaced by reconnect");
+        } catch {
+          // Ignore
+        }
+      } else {
+        keptSockets.push(ws);
+      }
+    }
+    existingSockets = keptSockets;
+
     if (existingSockets.length >= MAX_PEERS_PER_ROOM) {
       return new Response(`Room is full (max ${MAX_PEERS_PER_ROOM} peers)`, { status: 409 });
     }
@@ -170,7 +258,7 @@ export class PunchRoom implements DurableObject {
 
     const role: "initiator" | "responder" =
       existingSockets.length === 0 ? "initiator" : "responder";
-    const virtualIp = this.allocateVirtualIp(existingSockets, requestedIp);
+    const virtualIp = await this.allocateVirtualIp(existingSockets, peerId, requestedIp);
 
     const now = Date.now();
     const attachment: PeerAttachment = {
@@ -267,6 +355,20 @@ export class PunchRoom implements DurableObject {
             this.pruneStaleSockets();
             return;
           }
+          if (parsed.type === "sync_peers") {
+            const alive = this.pruneStaleSockets();
+            try {
+              ws.send(
+                JSON.stringify({
+                  type: "peers_sync",
+                  peers: this.buildRoster(alive),
+                })
+              );
+            } catch {
+              try { ws.close(1011, "stale"); } catch {}
+            }
+            return;
+          }
           if (typeof parsed.to === "string" && parsed.to.length > 0) {
             targetPeerId = parsed.to;
           }
@@ -341,9 +443,16 @@ export class PunchRoom implements DurableObject {
 
   async webSocketClose(ws: WebSocket): Promise<void> {
     const info = ws.deserializeAttachment() as PeerAttachment | null;
-    const sockets = this.state.getWebSockets();
-    for (const peer of sockets) {
-      if (peer !== ws) {
+    const sockets = this.state.getWebSockets().filter((p) => p !== ws);
+    // Avoid broadcasting peer_left if another newer socket with the exact same peerId already replaced it
+    const replaced =
+      info?.peerId != null &&
+      sockets.some((p) => {
+        const a = p.deserializeAttachment() as PeerAttachment | null;
+        return a?.peerId === info.peerId;
+      });
+    if (!replaced) {
+      for (const peer of sockets) {
         try {
           peer.send(
             JSON.stringify({
@@ -357,6 +466,7 @@ export class PunchRoom implements DurableObject {
         }
       }
     }
+    this.broadcastRoster(sockets);
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {

@@ -694,6 +694,7 @@
       const map = {
         LOCAL: '本机',
         DIRECT: 'P2P 直连',
+        HOP: 'P2P 成员转发',
         RELAY: '中继转发',
         PUNCHING: '打洞中...',
         FAILED: '连接失败',
@@ -721,8 +722,9 @@
         'NAT4-SuperBirthday-MultiSocket': 'NAT4 超级生日攻击多套接字',
         'NAT4-SuperBirthday-PortSpray': 'NAT4 全端口超级生日扫射',
         'Dual-Random-NAT4-AggressiveMatrix': '双随机 NAT4 稳态多波矩阵',
+        'P2P-MultiHop': 'P2P 多跳互助转发 (A→B→C)',
         'WSS-Relay': 'Worker 中继转发',
-        'NAT4 Punching': '正在执行 NAT4 激进打洞...',
+        'NAT4 Punching': '正在执行 NAT4 打洞...',
       };
       return map[s] || s;
     }
@@ -789,7 +791,7 @@
           </tr>`);
         }
         for (const p of peers) {
-          const cls = p.link_mode === 'DIRECT' ? 'ok' : (p.link_mode === 'FAILED' ? 'err' : 'warn');
+          const cls = p.link_mode === 'DIRECT' ? 'ok' : (p.link_mode === 'HOP' ? 'self' : (p.link_mode === 'FAILED' ? 'err' : 'warn'));
           const rtt = p.rtt_ms != null ? p.rtt_ms.toFixed(1) + ' ms' : '-';
           const loss = p.ping_sent > 0 ? p.loss_pct.toFixed(1) + '% (' + p.ping_recv + '/' + p.ping_sent + ')' : '-';
           rows.push(`<tr>
