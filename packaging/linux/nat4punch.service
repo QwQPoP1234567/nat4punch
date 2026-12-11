@@ -1,0 +1,15 @@
+[Unit]
+Description=nat4punch E2EE Mesh VPN & NAT4 Hole-Punching Dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=NAT4PUNCH_DATA_DIR=/var/lib/nat4punch
+ExecStartPre=-/sbin/modprobe tun
+ExecStart=/usr/local/bin/nat4punch web --web-bind 0.0.0.0:17080
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

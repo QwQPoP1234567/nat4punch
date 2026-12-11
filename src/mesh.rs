@@ -1,0 +1,909 @@
+//! Multi-Peer P2P Mesh VPN Engine (ChaCha20-Poly1305 E2EE `N4E1` frames, room+password isolation):
+//! - Default relay DISABLED (pure direct P2P unless `enable_relay = true`).
+//! - Creates local Wintun virtual adapter (`nat4punch`), performs aggressive pairwise NAT4
+//!   hole-punching, runs 5-second Ping RTT/loss checks per peer, and updates `AppState` for Web UI.
+
+use crate::crypto::E2eeCipher;
+use crate::protocol::{
+    decode_encrypted_frame, encode_encrypted_frame, DecodeE2eeResult, FrameType, NatProfile,
+    PeerSummary, SignalMsg,
+};
+use crate::punch::{bind_reusable_udp, punch_hole, PunchConfig};
+use crate::state::{AppState, PeerSnapshot};
+use crate::stun::{build_nat_profile, stun_query};
+use crate::tun_dev::open_tun_device;
+use crate::tunnel::connect_signal_ws;
+use anyhow::{anyhow, Result};
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::net::{lookup_host, UdpSocket};
+use tokio::sync::{mpsc, watch, Mutex, RwLock};
+use tokio::task::JoinHandle;
+use tokio::time::{interval, timeout, Instant};
+use tokio_tungstenite::tungstenite::Message;
+use tracing::{info, warn};
+
+/// Options for joining a multi-peer Mesh VPN room.
+pub struct MeshOptions {
+    pub signal: String,
+    pub room: String,
+    pub password: String,
+    pub requested_ip: Option<String>,
+    pub adapter_name: String,
+    pub stun_servers: Vec<String>,
+    pub punch_cfg: PunchConfig,
+    /// Default false (relay disabled by default in all modes).
+    pub enable_relay: bool,
+    pub app_state: Arc<AppState>,
+    /// Optional graceful stop signal (used by Web UI Stop/Restart so Wintun & WS close cleanly).
+    pub stop_rx: Option<watch::Receiver<bool>>,
+}
+
+#[derive(Clone)]
+enum PeerRoute {
+    Punching,
+    Relay,
+    DirectUdp {
+        socket: Arc<UdpSocket>,
+        peer_addr: SocketAddr,
+        strategy: String,
+        last_seen: Instant,
+    },
+    Failed(String),
+}
+
+struct PeerState {
+    peer_id: String,
+    virtual_ip: Ipv4Addr,
+    session_id: u64,
+    route: PeerRoute,
+    rtt_ms: Option<f64>,
+    ping_sent: u64,
+    ping_recv: u64,
+    sig_tx: mpsc::UnboundedSender<SignalMsg>,
+}
+
+type PeerTable = Arc<RwLock<HashMap<Ipv4Addr, PeerState>>>;
+type PeerIdIndex = Arc<RwLock<HashMap<String, Ipv4Addr>>>;
+
+fn now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
+fn pair_session_id(a: &str, b: &str) -> u64 {
+    let (first, second) = if a <= b { (a, b) } else { (b, a) };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in first
+        .bytes()
+        .chain(std::iter::once(b':'))
+        .chain(second.bytes())
+    {
+        h ^= byte as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Run the multi-peer Mesh VPN with Wintun virtual adapter and ChaCha20-Poly1305 E2EE.
+pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
+    let my_peer_id = format!("{:08x}", rand::random::<u32>());
+    let cipher = E2eeCipher::from_room_secret(&opts.room, &opts.password);
+
+    let base_url = match &opts.requested_ip {
+        Some(ip) if !ip.trim().is_empty() => {
+            let sep = if opts.signal.contains('?') { '&' } else { '?' };
+            format!("{}{}ip={}", opts.signal, sep, ip.trim())
+        }
+        _ => opts.signal.clone(),
+    };
+
+    info!(
+        "Step 1/3: Connecting to Mesh room '{}' (E2EE=ChaCha20-Poly1305, relay={}) as peer {}...",
+        opts.room, opts.enable_relay, my_peer_id
+    );
+    let (ws_tx, mut text_rx, mut bin_rx) =
+        connect_signal_ws(&base_url, &opts.room, &opts.password, &my_peer_id).await?;
+
+    let (my_virtual_ip, initial_peers): (Ipv4Addr, Vec<PeerSummary>) = loop {
+        let raw = text_rx
+            .recv()
+            .await
+            .ok_or_else(|| anyhow!("Signaling WebSocket closed before Welcome"))?;
+        if let Ok(SignalMsg::Welcome {
+            virtual_ip,
+            peers,
+            peers_in_room,
+            ..
+        }) = serde_json::from_str::<SignalMsg>(&raw)
+        {
+            let vip_str = virtual_ip
+                .ok_or_else(|| anyhow!("Server did not assign virtual_ip (is Worker upgraded?)"))?;
+            let vip: Ipv4Addr = vip_str.parse()?;
+            info!(
+                "Joined Mesh room '{}' | Assigned Virtual IP: {}/24 | Online peers: {}",
+                opts.room, vip, peers_in_room
+            );
+            break (vip, peers);
+        }
+    };
+
+    info!(
+        "Step 2/3: Creating Wintun virtual network adapter '{}'...",
+        opts.adapter_name
+    );
+    let mut tun = open_tun_device(&opts.adapter_name, my_virtual_ip, 1380)?;
+
+    {
+        let mut st = opts.app_state.status.write().await;
+        st.running = true;
+        st.room = opts.room.clone();
+        st.signal_url = opts.signal.clone();
+        st.my_peer_id = my_peer_id.clone();
+        st.my_virtual_ip = my_virtual_ip.to_string();
+        st.e2ee = "ChaCha20-Poly1305 (E2EE)".to_string();
+        st.relay_enabled = opts.enable_relay;
+        st.peers.clear();
+    }
+
+    info!("========================================================");
+    info!("  虚拟局域网已启动! 本机虚拟 IP: {}/24", my_virtual_ip);
+    info!(
+        "  房间: {} | 加密: ChaCha20-Poly1305 (E2EE) | 中继: {}",
+        opts.room,
+        if opts.enable_relay { "已开启" } else { "已关闭(纯直连)" }
+    );
+    info!("========================================================");
+
+    let peers: PeerTable = Arc::new(RwLock::new(HashMap::new()));
+    let id_to_ip: PeerIdIndex = Arc::new(RwLock::new(HashMap::new()));
+    let peer_tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+
+    // Broadcast our current local port forwards to everyone in the room immediately
+    broadcast_local_forwards(&opts.app_state, &ws_tx, &my_peer_id, my_virtual_ip, None).await;
+    let mut fwd_rx = opts.app_state.forwards_notify.subscribe();
+
+    for p in initial_peers {
+        if let Ok(vip) = p.virtual_ip.parse::<Ipv4Addr>() {
+            if p.peer_id != my_peer_id {
+                register_and_punch_peer(
+                    my_peer_id.clone(),
+                    p.peer_id,
+                    vip,
+                    peers.clone(),
+                    id_to_ip.clone(),
+                    peer_tasks.clone(),
+                    ws_tx.clone(),
+                    tun.tx_to_os.clone(),
+                    cipher.clone(),
+                    opts.stun_servers.clone(),
+                    opts.punch_cfg.clone(),
+                    opts.enable_relay,
+                    opts.app_state.clone(),
+                )
+                .await;
+            }
+        }
+    }
+
+    // Task A: Outbound OS TUN -> E2EE Direct UDP (or WSS Relay if explicitly enabled)
+    let peers_out = peers.clone();
+    let ws_tx_out = ws_tx.clone();
+    let cipher_out = cipher.clone();
+    let enable_relay = opts.enable_relay;
+    let mut rx_from_os = tun
+        .take_rx()
+        .ok_or_else(|| anyhow!("TUN receiver already taken"))?;
+    let tun_out_handle = tokio::spawn(async move {
+        while let Some(ip_pkt) = rx_from_os.recv().await {
+            if ip_pkt.len() < 20 || (ip_pkt[0] >> 4) != 4 {
+                continue;
+            }
+            let dst_ip = Ipv4Addr::new(ip_pkt[16], ip_pkt[17], ip_pkt[18], ip_pkt[19]);
+            if dst_ip == my_virtual_ip {
+                continue;
+            }
+            let is_broadcast = dst_ip.octets()[3] == 255
+                || (dst_ip.octets()[0] >= 224 && dst_ip.octets()[0] <= 239);
+
+            let guard = peers_out.read().await;
+            if is_broadcast {
+                for state in guard.values() {
+                    send_ip_packet(state, &ip_pkt, &cipher_out, &ws_tx_out, enable_relay).await;
+                }
+            } else if let Some(state) = guard.get(&dst_ip) {
+                send_ip_packet(state, &ip_pkt, &cipher_out, &ws_tx_out, enable_relay).await;
+            }
+        }
+    });
+
+    // Task B: Inbound Cloudflare Worker WSS Binary Relay (only when enable_relay = true)
+    let tx_to_os_relay = tun.tx_to_os.clone();
+    let cipher_relay = cipher.clone();
+    let relay_in_handle = tokio::spawn(async move {
+        while let Some(raw) = bin_rx.recv().await {
+            if !enable_relay {
+                continue;
+            }
+            if let DecodeE2eeResult::Ok(FrameType::IpPacket, _sid, payload) =
+                decode_encrypted_frame(&cipher_relay, &raw)
+            {
+                if payload.len() >= 20 && (payload[0] >> 4) == 4 {
+                    let dst_ip = Ipv4Addr::new(payload[16], payload[17], payload[18], payload[19]);
+                    let is_broadcast = dst_ip.octets()[3] == 255
+                        || (dst_ip.octets()[0] >= 224 && dst_ip.octets()[0] <= 239);
+                    if dst_ip == my_virtual_ip || is_broadcast {
+                        let _ = tx_to_os_relay.send(payload);
+                    }
+                }
+            }
+        }
+    });
+
+    // Task C: 5-second Ping RTT/loss probe + live Web UI AppState sync
+    let peers_status = peers.clone();
+    let app_state_sync = opts.app_state.clone();
+    let cipher_ping = cipher.clone();
+    let status_handle = tokio::spawn(async move {
+        let mut ping_tick = interval(Duration::from_secs(5));
+        let mut tick_count = 0u64;
+        loop {
+            ping_tick.tick().await;
+            tick_count += 1;
+
+            let now = Instant::now();
+            let ts_bytes = now_us().to_be_bytes();
+
+            {
+                let mut guard = peers_status.write().await;
+                for state in guard.values_mut() {
+                    let mut stale = false;
+                    if let PeerRoute::DirectUdp {
+                        socket,
+                        peer_addr,
+                        last_seen,
+                        ..
+                    } = &state.route
+                    {
+                        if now.duration_since(*last_seen) > Duration::from_secs(25) {
+                            stale = true;
+                        } else {
+                            let pkt = encode_encrypted_frame(
+                                &cipher_ping,
+                                FrameType::Ping,
+                                state.session_id,
+                                &ts_bytes,
+                            );
+                            let _ = socket.send_to(&pkt, *peer_addr).await;
+                            state.ping_sent += 1;
+                        }
+                    }
+                    if stale {
+                        warn!(
+                            "Direct link to {} ({}) timed out!",
+                            state.virtual_ip, state.peer_id
+                        );
+                        state.route = if enable_relay {
+                            PeerRoute::Relay
+                        } else {
+                            PeerRoute::Failed("心跳超时".to_string())
+                        };
+                        state.rtt_ms = None;
+                    }
+                }
+            }
+
+            sync_peers_to_app_state(&peers_status, &app_state_sync).await;
+
+            if tick_count % 3 == 0 {
+                let guard = peers_status.read().await;
+                if guard.is_empty() {
+                    info!("[Mesh] 本机 {} | 房间内暂无其他在线节点，等待加入...", my_virtual_ip);
+                } else {
+                    info!("--- [Mesh 节点状态 | 本机: {}] ---", my_virtual_ip);
+                    let mut list: Vec<&PeerState> = guard.values().collect();
+                    list.sort_by_key(|p| p.virtual_ip);
+                    for p in list {
+                        let (mode_str, detail) = route_display(&p.route);
+                        let rtt = p
+                            .rtt_ms
+                            .map(|ms| format!("{:.1} ms", ms))
+                            .unwrap_or_else(|| "-".to_string());
+                        info!(
+                            "  {} | peer={} | {} ({}) | 5s Ping RTT: {}",
+                            p.virtual_ip, p.peer_id, mode_str, detail, rtt
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    // Main Signaling Loop (with graceful stop signal + live forwards broadcast)
+    let mut stop_rx = opts.stop_rx;
+    let mut stopped_by_user = false;
+    loop {
+        let raw_opt = if let Some(ref mut srx) = stop_rx {
+            if *srx.borrow() {
+                stopped_by_user = true;
+                break;
+            }
+            tokio::select! {
+                _ = srx.changed() => {
+                    if *srx.borrow() {
+                        stopped_by_user = true;
+                        break;
+                    }
+                    continue;
+                }
+                _ = fwd_rx.recv() => {
+                    broadcast_local_forwards(&opts.app_state, &ws_tx, &my_peer_id, my_virtual_ip, None).await;
+                    continue;
+                }
+                msg = text_rx.recv() => msg,
+            }
+        } else {
+            tokio::select! {
+                _ = fwd_rx.recv() => {
+                    broadcast_local_forwards(&opts.app_state, &ws_tx, &my_peer_id, my_virtual_ip, None).await;
+                    continue;
+                }
+                msg = text_rx.recv() => msg,
+            }
+        };
+
+        let Some(raw) = raw_opt else {
+            break;
+        };
+
+        let msg = match serde_json::from_str::<SignalMsg>(&raw) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+
+        match msg {
+            SignalMsg::PeerJoined {
+                peer_id,
+                virtual_ip,
+                ..
+            } => {
+                if peer_id == my_peer_id {
+                    continue;
+                }
+                if let Some(vip_str) = virtual_ip {
+                    if let Ok(vip) = vip_str.parse::<Ipv4Addr>() {
+                        // Share our active port-forwarding list directly with the newly joined peer
+                        broadcast_local_forwards(
+                            &opts.app_state,
+                            &ws_tx,
+                            &my_peer_id,
+                            my_virtual_ip,
+                            Some(peer_id.clone()),
+                        )
+                        .await;
+                        register_and_punch_peer(
+                            my_peer_id.clone(),
+                            peer_id,
+                            vip,
+                            peers.clone(),
+                            id_to_ip.clone(),
+                            peer_tasks.clone(),
+                            ws_tx.clone(),
+                            tun.tx_to_os.clone(),
+                            cipher.clone(),
+                            opts.stun_servers.clone(),
+                            opts.punch_cfg.clone(),
+                            opts.enable_relay,
+                            opts.app_state.clone(),
+                        )
+                        .await;
+                        sync_peers_to_app_state(&peers, &opts.app_state).await;
+                    }
+                }
+            }
+            SignalMsg::PeerLeft { peer_id, .. } => {
+                opts.app_state.remove_remote_forwards(&peer_id).await;
+                if let Some(vip) = id_to_ip.write().await.remove(&peer_id) {
+                    peers.write().await.remove(&vip);
+                    info!("Peer '{}' ({}) left the Mesh room", peer_id, vip);
+                    sync_peers_to_app_state(&peers, &opts.app_state).await;
+                }
+            }
+            SignalMsg::ForwardsSync {
+                virtual_ip,
+                forwards,
+                from,
+                ..
+            } => {
+                if let Some(sender_id) = from {
+                    if sender_id != my_peer_id {
+                        opts.app_state
+                            .set_remote_forwards(&sender_id, &virtual_ip, forwards)
+                            .await;
+                    }
+                }
+            }
+            SignalMsg::Profile { ref from, .. }
+            | SignalMsg::PunchReady { ref from, .. }
+            | SignalMsg::PunchResult { ref from, .. } => {
+                if let Some(sender_id) = from {
+                    if let Some(&vip) = id_to_ip.read().await.get(sender_id) {
+                        if let Some(state) = peers.read().await.get(&vip) {
+                            let _ = state.sig_tx.send(msg);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Thorough cleanup: abort all child tasks, close WebSocket, and release Wintun session
+    tun_out_handle.abort();
+    relay_in_handle.abort();
+    status_handle.abort();
+    {
+        let mut tasks = peer_tasks.lock().await;
+        for h in tasks.drain(..) {
+            h.abort();
+        }
+    }
+    drop(ws_tx);
+    tun.close();
+    {
+        let mut st = opts.app_state.status.write().await;
+        st.running = false;
+        st.my_virtual_ip.clear();
+        st.my_peer_id.clear();
+        st.peers.clear();
+    }
+    opts.app_state.clear_remote_forwards().await;
+    if stopped_by_user {
+        info!("Mesh VPN 已安全停止并释放虚拟网卡与信令连接");
+        Ok(())
+    } else {
+        Err(anyhow!("Signaling WebSocket disconnected"))
+    }
+}
+
+async fn broadcast_local_forwards(
+    app_state: &Arc<AppState>,
+    ws_tx: &mpsc::UnboundedSender<Message>,
+    my_peer_id: &str,
+    my_virtual_ip: Ipv4Addr,
+    to: Option<String>,
+) {
+    let forwards = app_state.local_shared_forwards().await;
+    let msg = SignalMsg::ForwardsSync {
+        virtual_ip: my_virtual_ip.to_string(),
+        forwards,
+        to,
+        from: Some(my_peer_id.to_string()),
+    };
+    if let Ok(json) = serde_json::to_string(&msg) {
+        let _ = ws_tx.send(Message::Text(json));
+    }
+}
+
+fn route_display(route: &PeerRoute) -> (&'static str, String) {
+    match route {
+        PeerRoute::DirectUdp {
+            peer_addr,
+            strategy,
+            ..
+        } => ("DIRECT", format!("{} -> {}", strategy, peer_addr)),
+        PeerRoute::Relay => ("RELAY", "Cloudflare Worker WSS".to_string()),
+        PeerRoute::Punching => ("PUNCHING", "正在执行 NAT4 激进打洞...".to_string()),
+        PeerRoute::Failed(reason) => ("FAILED", reason.clone()),
+    }
+}
+
+async fn sync_peers_to_app_state(peers: &PeerTable, app_state: &Arc<AppState>) {
+    let guard = peers.read().await;
+    let mut snaps: Vec<PeerSnapshot> = guard
+        .values()
+        .map(|p| {
+            let (link_mode, strategy, endpoint) = match &p.route {
+                PeerRoute::DirectUdp {
+                    peer_addr,
+                    strategy,
+                    ..
+                } => ("DIRECT".to_string(), strategy.clone(), peer_addr.to_string()),
+                PeerRoute::Relay => (
+                    "RELAY".to_string(),
+                    "WSS-Relay".to_string(),
+                    "Worker".to_string(),
+                ),
+                PeerRoute::Punching => (
+                    "PUNCHING".to_string(),
+                    "NAT4 Punching".to_string(),
+                    "-".to_string(),
+                ),
+                PeerRoute::Failed(reason) => ("FAILED".to_string(), reason.clone(), "-".to_string()),
+            };
+            let loss_pct = if p.ping_sent > 0 {
+                let lost = p.ping_sent.saturating_sub(p.ping_recv);
+                (lost as f64 / p.ping_sent as f64) * 100.0
+            } else {
+                0.0
+            };
+            PeerSnapshot {
+                peer_id: p.peer_id.clone(),
+                virtual_ip: p.virtual_ip.to_string(),
+                link_mode,
+                strategy,
+                endpoint,
+                rtt_ms: p.rtt_ms,
+                ping_sent: p.ping_sent,
+                ping_recv: p.ping_recv,
+                loss_pct,
+            }
+        })
+        .collect();
+    snaps.sort_by(|a, b| a.virtual_ip.cmp(&b.virtual_ip));
+    app_state.status.write().await.peers = snaps;
+}
+
+async fn send_ip_packet(
+    state: &PeerState,
+    ip_pkt: &[u8],
+    cipher: &E2eeCipher,
+    ws_tx: &mpsc::UnboundedSender<Message>,
+    enable_relay: bool,
+) {
+    let frame = encode_encrypted_frame(cipher, FrameType::IpPacket, state.session_id, ip_pkt);
+    match &state.route {
+        PeerRoute::DirectUdp {
+            socket, peer_addr, ..
+        } => {
+            let _ = socket.send_to(&frame, *peer_addr).await;
+        }
+        PeerRoute::Relay => {
+            if enable_relay {
+                let _ = ws_tx.send(Message::Binary(frame));
+            }
+        }
+        PeerRoute::Punching | PeerRoute::Failed(_) => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn register_and_punch_peer(
+    my_peer_id: String,
+    remote_peer_id: String,
+    remote_vip: Ipv4Addr,
+    peers: PeerTable,
+    id_to_ip: PeerIdIndex,
+    peer_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    ws_tx: mpsc::UnboundedSender<Message>,
+    tx_to_os: mpsc::UnboundedSender<Vec<u8>>,
+    cipher: E2eeCipher,
+    stun_servers: Vec<String>,
+    punch_cfg: PunchConfig,
+    enable_relay: bool,
+    app_state: Arc<AppState>,
+) {
+    if id_to_ip.read().await.contains_key(&remote_peer_id) {
+        return;
+    }
+
+    let session_id = pair_session_id(&my_peer_id, &remote_peer_id);
+    let (sig_tx, mut sig_rx) = mpsc::unbounded_channel::<SignalMsg>();
+
+    {
+        id_to_ip
+            .write()
+            .await
+            .insert(remote_peer_id.clone(), remote_vip);
+        peers.write().await.insert(
+            remote_vip,
+            PeerState {
+                peer_id: remote_peer_id.clone(),
+                virtual_ip: remote_vip,
+                session_id,
+                route: if enable_relay {
+                    PeerRoute::Relay
+                } else {
+                    PeerRoute::Punching
+                },
+                rtt_ms: None,
+                ping_sent: 0,
+                ping_recv: 0,
+                sig_tx,
+            },
+        );
+    }
+
+    info!(
+        "[Mesh] 新节点上线: {} (peer={}) -> 开始激进 NAT4 打洞...",
+        remote_vip, remote_peer_id
+    );
+
+    let task_handle = tokio::spawn(async move {
+        let is_initiator = my_peer_id < remote_peer_id;
+        let sock_v4 = match bind_reusable_udp("0.0.0.0:0".parse().unwrap()) {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                warn!("[Mesh {}] bind v4 failed: {}", remote_vip, e);
+                return;
+            }
+        };
+        let sock_v6 = if !punch_cfg.disable_ipv6 {
+            bind_reusable_udp("[::]:0".parse().unwrap())
+                .ok()
+                .map(Arc::new)
+        } else {
+            None
+        };
+
+        let mut local_profile = build_nat_profile(
+            &sock_v4,
+            sock_v6.as_deref(),
+            &stun_servers,
+            !punch_cfg.disable_upnp,
+        )
+        .await;
+        info!(
+            "[Mesh {}] 本机 NAT 探测完成: type={:?}, ipv4={:?}:{:?}, ipv6={:?}",
+            remote_vip,
+            local_profile.nat_type,
+            local_profile.public_ipv4,
+            local_profile.last_public_port,
+            local_profile.public_ipv6
+        );
+        app_state.status.write().await.local_nat_type = format!("{:?}", local_profile.nat_type);
+
+        let profile_msg = SignalMsg::Profile {
+            session_id,
+            profile: local_profile.clone(),
+            to: Some(remote_peer_id.clone()),
+            from: Some(my_peer_id.clone()),
+        };
+        if let Ok(json) = serde_json::to_string(&profile_msg) {
+            let _ = ws_tx.send(Message::Text(json));
+        }
+
+        let mut remote_profile: NatProfile = match timeout(Duration::from_secs(20), async {
+            while let Some(msg) = sig_rx.recv().await {
+                if let SignalMsg::Profile { profile, .. } = msg {
+                    return Some(profile);
+                }
+            }
+            None
+        })
+        .await
+        {
+            Ok(Some(p)) => p,
+            _ => {
+                warn!(
+                    "[Mesh {}] 等待对端 {} 的 Profile 超时 (20s)，对端可能已离线",
+                    remote_vip, remote_peer_id
+                );
+                if let Some(st) = peers.write().await.get_mut(&remote_vip) {
+                    if !enable_relay {
+                        st.route = PeerRoute::Failed("对端信令无响应(超时)".to_string());
+                    }
+                }
+                sync_peers_to_app_state(&peers, &app_state).await;
+                return;
+            }
+        };
+
+        info!(
+            "[Mesh {}] 收到对端 NAT 信息: type={:?}, ipv4={:?}:{:?}, ipv6={:?}",
+            remote_vip,
+            remote_profile.nat_type,
+            remote_profile.public_ipv4,
+            remote_profile.last_public_port,
+            remote_profile.public_ipv6
+        );
+
+        let fresh_port = if local_profile.nat_type.is_symmetric() {
+            refresh_base_port(&sock_v4, &stun_servers).await
+        } else {
+            local_profile.last_public_port
+        };
+        if let Some(p) = fresh_port {
+            local_profile.last_public_port = Some(p);
+        }
+
+        let ready_msg = SignalMsg::PunchReady {
+            session_id,
+            fresh_port,
+            to: Some(remote_peer_id.clone()),
+            from: Some(my_peer_id.clone()),
+        };
+        if let Ok(json) = serde_json::to_string(&ready_msg) {
+            let _ = ws_tx.send(Message::Text(json));
+        }
+
+        if let Ok(Some(SignalMsg::PunchReady {
+            fresh_port: Some(rp),
+            ..
+        })) = timeout(Duration::from_secs(12), sig_rx.recv()).await
+        {
+            remote_profile.last_public_port = Some(rp);
+        }
+
+        match punch_hole(
+            session_id,
+            is_initiator,
+            sock_v4,
+            sock_v6,
+            &local_profile,
+            &remote_profile,
+            &punch_cfg,
+        )
+        .await
+        {
+            Ok(success) => {
+                info!(
+                    "[Mesh {}] 打洞成功! P2P 直连已建立: {} ({})",
+                    remote_vip, success.peer_addr, success.strategy
+                );
+                let direct_sock = success.socket.clone();
+                let direct_addr = success.peer_addr;
+
+                {
+                    let mut guard = peers.write().await;
+                    if let Some(st) = guard.get_mut(&remote_vip) {
+                        st.route = PeerRoute::DirectUdp {
+                            socket: direct_sock.clone(),
+                            peer_addr: direct_addr,
+                            strategy: success.strategy,
+                            last_seen: Instant::now(),
+                        };
+                    } else {
+                        return;
+                    }
+                }
+                sync_peers_to_app_state(&peers, &app_state).await;
+
+                // Dedicated E2EE Direct UDP reader -> OS TUN
+                let mut buf = vec![0u8; 65536];
+                let mut last_warn_at: Option<Instant> = None;
+                loop {
+                    match direct_sock.recv_from(&mut buf).await {
+                        Ok((n, _from)) => match decode_encrypted_frame(&cipher, &buf[..n]) {
+                            DecodeE2eeResult::Ok(ft, sid, payload) => {
+                                if sid != session_id {
+                                    continue;
+                                }
+                                match ft {
+                                    FrameType::IpPacket => {
+                                        if payload.len() >= 20 && (payload[0] >> 4) == 4 {
+                                            let _ = tx_to_os.send(payload);
+                                            if let Some(st) =
+                                                peers.write().await.get_mut(&remote_vip)
+                                            {
+                                                if let PeerRoute::DirectUdp { last_seen, .. } =
+                                                    &mut st.route
+                                                {
+                                                    *last_seen = Instant::now();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    FrameType::Ping => {
+                                        let pong = encode_encrypted_frame(
+                                            &cipher,
+                                            FrameType::Pong,
+                                            session_id,
+                                            &payload,
+                                        );
+                                        let _ = direct_sock.send_to(&pong, direct_addr).await;
+                                        if let Some(st) =
+                                            peers.write().await.get_mut(&remote_vip)
+                                        {
+                                            if let PeerRoute::DirectUdp { last_seen, .. } =
+                                                &mut st.route
+                                            {
+                                                *last_seen = Instant::now();
+                                            }
+                                        }
+                                    }
+                                    FrameType::Pong => {
+                                        if payload.len() == 8 {
+                                            let sent =
+                                                u64::from_be_bytes(payload.try_into().unwrap());
+                                            let rtt =
+                                                now_us().saturating_sub(sent) as f64 / 1000.0;
+                                            if let Some(st) =
+                                                peers.write().await.get_mut(&remote_vip)
+                                            {
+                                                st.rtt_ms = Some(rtt);
+                                                st.ping_recv += 1;
+                                                if let PeerRoute::DirectUdp {
+                                                    last_seen, ..
+                                                } = &mut st.route
+                                                {
+                                                    *last_seen = Instant::now();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            DecodeE2eeResult::PlaintextFrame(ft) => {
+                                // Ignore trailing punch handshake packets right after punch completes
+                                if !matches!(
+                                    ft,
+                                    FrameType::PunchSyn
+                                        | FrameType::PunchSynAck
+                                        | FrameType::PunchAck
+                                ) && last_warn_at
+                                    .map(|t| t.elapsed() >= Duration::from_secs(5))
+                                    .unwrap_or(true)
+                                {
+                                    warn!(
+                                        "[Mesh {}] 收到未加密的旧版数据包 ({:?})，请确保两端都升级为新版加密程序!",
+                                        remote_vip, ft
+                                    );
+                                    last_warn_at = Some(Instant::now());
+                                }
+                            }
+                            DecodeE2eeResult::AuthFailed => {
+                                if last_warn_at
+                                    .map(|t| t.elapsed() >= Duration::from_secs(5))
+                                    .unwrap_or(true)
+                                {
+                                    warn!(
+                                        "[Mesh {}] ChaCha20-Poly1305 解密认证失败，请检查两端房间号与密码是否完全一致!",
+                                        remote_vip
+                                    );
+                                    last_warn_at = Some(Instant::now());
+                                }
+                            }
+                            DecodeE2eeResult::Invalid => {}
+                        },
+                        Err(e) => {
+                            if e.kind() == std::io::ErrorKind::ConnectionReset
+                                || e.raw_os_error() == Some(10054)
+                            {
+                                continue;
+                            }
+                            warn!("[Mesh {}] Direct UDP recv error: {}", remote_vip, e);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if enable_relay {
+                    warn!(
+                        "[Mesh {}] 直连打洞未命中 ({})，保持 WSS 中继互通",
+                        remote_vip, e
+                    );
+                } else {
+                    warn!(
+                        "[Mesh {}] 直连打洞未命中 ({})，且中继默认已关闭",
+                        remote_vip, e
+                    );
+                    if let Some(st) = peers.write().await.get_mut(&remote_vip) {
+                        st.route = PeerRoute::Failed("直连打洞未命中(中继已关)".to_string());
+                    }
+                    sync_peers_to_app_state(&peers, &app_state).await;
+                }
+            }
+        }
+    });
+    peer_tasks.lock().await.push(task_handle);
+}
+
+async fn refresh_base_port(sock: &UdpSocket, stun_servers: &[String]) -> Option<u16> {
+    for server in stun_servers {
+        if let Ok(Ok(mut addrs)) = timeout(Duration::from_secs(1), lookup_host(server)).await {
+            if let Some(addr) = addrs.find(|a| a.is_ipv4()) {
+                if let Ok(mapped) = stun_query(sock, addr, Duration::from_millis(800)).await {
+                    return Some(mapped.port());
+                }
+            }
+        }
+    }
+    None
+}

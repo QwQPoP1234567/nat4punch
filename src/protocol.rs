@@ -1,0 +1,281 @@
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+
+/// Magic header for UDP hole-punching handshake frames (plaintext, zero overhead).
+pub const PACKET_MAGIC: [u8; 4] = *b"N4P1";
+
+/// Magic header for ChaCha20-Poly1305 E2EE tunnel & Mesh VPN data frames.
+/// Uses distinct magic so relay/receivers never confuse ciphertext with plaintext IPv4 headers.
+pub const PACKET_MAGIC_E2EE: [u8; 4] = *b"N4E1";
+
+/// Detailed NAT classification inspired by EasyTier & RFC 5780.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NatType {
+    /// Endpoint-independent mapping (NAT1 / NAT2 / NAT3).
+    Cone,
+    /// Symmetric NAT (NAT4) with sequentially incrementing external ports.
+    SymmetricEasyInc { step: i32 },
+    /// Symmetric NAT (NAT4) with sequentially decrementing external ports.
+    SymmetricEasyDec { step: i32 },
+    /// Carrier-Grade NAT4 using Port Block Allocation (PBA): random within a narrow port block.
+    SymmetricPortBlock { min_port: u16, max_port: u16 },
+    /// Symmetric NAT (NAT4) with unpredictable / full-range random external ports.
+    SymmetricRandom,
+    /// Could not reach STUN servers.
+    Unknown,
+}
+
+impl NatType {
+    pub fn is_symmetric(&self) -> bool {
+        matches!(
+            self,
+            NatType::SymmetricEasyInc { .. }
+                | NatType::SymmetricEasyDec { .. }
+                | NatType::SymmetricPortBlock { .. }
+                | NatType::SymmetricRandom
+        )
+    }
+
+    pub fn is_predictable(&self) -> bool {
+        matches!(
+            self,
+            NatType::Cone | NatType::SymmetricEasyInc { .. } | NatType::SymmetricEasyDec { .. }
+        )
+    }
+}
+
+/// Result of probing local network / NAT behavior.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NatProfile {
+    pub nat_type: NatType,
+    /// Public IPv4 address observed via STUN.
+    pub public_ipv4: Option<String>,
+    /// Last observed public IPv4 port (base port for prediction).
+    pub last_public_port: Option<u16>,
+    /// All sampled public endpoints from STUN servers.
+    pub samples: Vec<SocketAddr>,
+    /// Public IPv6 endpoint observed via IPv6 STUN (if available).
+    pub public_ipv6: Option<SocketAddr>,
+    /// External IPv4 endpoint mapped via UPnP IGD / NAT-PMP (if available).
+    pub upnp_addr: Option<SocketAddr>,
+    /// Local LAN addresses (for same-LAN direct shortcut).
+    pub local_addrs: Vec<SocketAddr>,
+}
+
+/// Summary of a peer in a multi-peer Mesh room.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerSummary {
+    pub peer_id: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub virtual_ip: String,
+}
+
+/// Port-forwarding rule shared across all peers in the same Mesh room.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedForwardInfo {
+    pub proto: String,
+    pub port: u16,
+    pub listen: String,
+    pub target: String,
+}
+
+/// JSON signaling messages exchanged over Cloudflare Worker WebSocket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SignalMsg {
+    Welcome {
+        peer_id: String,
+        role: String,
+        peers_in_room: usize,
+        #[serde(default)]
+        virtual_ip: Option<String>,
+        #[serde(default)]
+        peers: Vec<PeerSummary>,
+    },
+    PeerJoined {
+        peer_id: String,
+        role: String,
+        #[serde(default)]
+        virtual_ip: Option<String>,
+    },
+    PeerLeft {
+        peer_id: String,
+        #[serde(default)]
+        virtual_ip: Option<String>,
+    },
+    /// Exchange NAT profile and session token (targeted via `to`/`from` in Mesh mode).
+    Profile {
+        session_id: u64,
+        profile: NatProfile,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// Synchronize punch start (carrying a fresh base port right before punching).
+    PunchReady {
+        session_id: u64,
+        fresh_port: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// Inform peer that direct link is established or switched.
+    PunchResult {
+        direct: bool,
+        strategy: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// Broadcast a peer's active port-forwarding rules to the Mesh room.
+    ForwardsSync {
+        virtual_ip: String,
+        forwards: Vec<SharedForwardInfo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+}
+
+/// Wire frame types carried over UDP (and over WSS binary relay).
+/// Format:
+/// [0..4]   PACKET_MAGIC ("N4P1")
+/// [4]      FrameType (u8)
+/// [5..13]  session_id (u64 BE)
+/// [13..]   payload
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameType {
+    /// Hole-punch SYN probe
+    PunchSyn = 0x01,
+    /// Hole-punch SYN-ACK reply
+    PunchSynAck = 0x02,
+    /// Hole-punch ACK confirmation
+    PunchAck = 0x03,
+    /// Keepalive / RTT ping (8-byte timestamp_us BE)
+    Ping = 0x10,
+    /// Keepalive / RTT pong (8-byte timestamp_us BE)
+    Pong = 0x11,
+    /// Chat / text message payload
+    Chat = 0x20,
+    /// Transparent UDP forward packet
+    UdpData = 0x30,
+    /// Reliable TCP-over-UDP stream frames
+    TcpOpen = 0x40,
+    TcpData = 0x41,
+    TcpAck = 0x42,
+    TcpClose = 0x43,
+    /// Raw IPv4 packet for Virtual Network Adapter (Mesh VPN TUN)
+    IpPacket = 0x50,
+}
+
+impl TryFrom<u8> for FrameType {
+    type Error = ();
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0x01 => Ok(Self::PunchSyn),
+            0x02 => Ok(Self::PunchSynAck),
+            0x03 => Ok(Self::PunchAck),
+            0x10 => Ok(Self::Ping),
+            0x11 => Ok(Self::Pong),
+            0x20 => Ok(Self::Chat),
+            0x30 => Ok(Self::UdpData),
+            0x40 => Ok(Self::TcpOpen),
+            0x41 => Ok(Self::TcpData),
+            0x42 => Ok(Self::TcpAck),
+            0x43 => Ok(Self::TcpClose),
+            0x50 => Ok(Self::IpPacket),
+            _ => Err(()),
+        }
+    }
+}
+
+pub const FRAME_HEADER_LEN: usize = 13;
+
+pub fn encode_frame(frame_type: FrameType, session_id: u64, payload: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+    buf.extend_from_slice(&PACKET_MAGIC);
+    buf.push(frame_type as u8);
+    buf.extend_from_slice(&session_id.to_be_bytes());
+    buf.extend_from_slice(payload);
+    buf
+}
+
+pub fn decode_frame(data: &[u8]) -> Option<(FrameType, u64, &[u8])> {
+    if data.len() < FRAME_HEADER_LEN || data[0..4] != PACKET_MAGIC {
+        return None;
+    }
+    let ft = FrameType::try_from(data[4]).ok()?;
+    let sid = u64::from_be_bytes(data[5..13].try_into().ok()?);
+    Some((ft, sid, &data[FRAME_HEADER_LEN..]))
+}
+
+/// Encode an E2EE frame using ChaCha20-Poly1305 AEAD:
+/// Header `[0..13]` (`N4E1` + FrameType + session_id) is bound as AEAD AAD.
+pub fn encode_encrypted_frame(
+    cipher: &crate::crypto::E2eeCipher,
+    frame_type: FrameType,
+    session_id: u64,
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    header[0..4].copy_from_slice(&PACKET_MAGIC_E2EE);
+    header[4] = frame_type as u8;
+    header[5..13].copy_from_slice(&session_id.to_be_bytes());
+
+    let sealed = cipher.encrypt(&header, plaintext);
+    let mut buf = Vec::with_capacity(FRAME_HEADER_LEN + sealed.len());
+    buf.extend_from_slice(&header);
+    buf.extend_from_slice(&sealed);
+    buf
+}
+
+/// Result of attempting to decode an E2EE frame.
+pub enum DecodeE2eeResult {
+    Ok(FrameType, u64, Vec<u8>),
+    /// Packet uses old plaintext N4P1 magic (e.g. punch handshake or unupgraded peer).
+    PlaintextFrame(FrameType),
+    /// Packet has N4E1 magic but AEAD tag verification failed (wrong password / tampered).
+    AuthFailed,
+    /// Unrecognized / truncated packet.
+    Invalid,
+}
+
+/// Decode and authenticate an E2EE `N4E1` frame.
+pub fn decode_encrypted_frame(
+    cipher: &crate::crypto::E2eeCipher,
+    data: &[u8],
+) -> DecodeE2eeResult {
+    if data.len() < FRAME_HEADER_LEN {
+        return DecodeE2eeResult::Invalid;
+    }
+    if data[0..4] == PACKET_MAGIC {
+        return match FrameType::try_from(data[4]) {
+            Ok(ft) => DecodeE2eeResult::PlaintextFrame(ft),
+            Err(_) => DecodeE2eeResult::Invalid,
+        };
+    }
+    if data[0..4] != PACKET_MAGIC_E2EE {
+        return DecodeE2eeResult::Invalid;
+    }
+    let ft = match FrameType::try_from(data[4]) {
+        Ok(ft) => ft,
+        Err(_) => return DecodeE2eeResult::Invalid,
+    };
+    let sid = match data[5..13].try_into() {
+        Ok(b) => u64::from_be_bytes(b),
+        Err(_) => return DecodeE2eeResult::Invalid,
+    };
+    let aad = &data[0..FRAME_HEADER_LEN];
+    match cipher.decrypt(aad, &data[FRAME_HEADER_LEN..]) {
+        Some(plain) => DecodeE2eeResult::Ok(ft, sid, plain),
+        None => DecodeE2eeResult::AuthFailed,
+    }
+}

@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Runtime logs, config & extracted wintun.dll (keep assets/wintun.dll!)
+nat4punch_*.txt
+nat4punch_config.json
+/wintun.dll
+
+# Cloudflare Worker local dev files
+worker/node_modules/
+worker/.wrangler/
+worker/dist/
+
+# Android build outputs & native libs (built in CI)
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
+android/local.properties
+*.apk
+*.spk

@@ -1,0 +1,16 @@
+name = "nat4punch-signal"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+routes = [
+  { pattern = "p2p2.8615768.xyz", custom_domain = true }
+]
+
+[durable_objects]
+bindings = [
+  { name = "ROOMS", class_name = "PunchRoom" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PunchRoom"]

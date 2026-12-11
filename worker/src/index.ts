@@ -1,0 +1,369 @@
+export interface Env {
+  ROOMS: DurableObjectNamespace;
+}
+
+interface PeerAttachment {
+  peerId: string;
+  role: "initiator" | "responder";
+  virtualIp: string;
+  joinedAt: number;
+  lastSeen: number;
+}
+
+const MAX_PEERS_PER_ROOM = 64;
+const SUBNET_PREFIX = "10.66.0.";
+// Strictly evict dead/abruptly-closed peers if no message/keepalive received for 15 seconds
+// (clients send keepalive every 5 seconds).
+const PEER_STALE_TIMEOUT_MS = 15_000;
+// N4P1 magic bytes + FrameType::IpPacket (0x50)
+const MAGIC_0 = 0x4e; // 'N'
+const MAGIC_1 = 0x34; // '4'
+const MAGIC_2 = 0x50; // 'P'
+const MAGIC_3 = 0x31; // '1'
+const FRAME_IP_PACKET = 0x50;
+const FRAME_HEADER_LEN = 13;
+
+/**
+ * Cloudflare Worker entry point:
+ * - GET /health -> 200 OK
+ * - GET /ws?room=<room_id>&peer=<peer_id>&ip=<optional_10.66.0.x> -> Multi-peer Mesh Durable Object
+ *
+ * Text frames: JSON signaling (targeted via optional `to` field, or broadcast).
+ * Binary frames:
+ *   - If N4P1 IpPacket (0x50): routed strictly by IPv4 destination header (bytes 13+16..13+20)
+ *     or broadcast for 10.66.0.255 / multicast.
+ *   - Otherwise (legacy 2-peer Chat/Tcp/Udp relay): forwarded to all other peers in room.
+ */
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/health" || url.pathname === "/") {
+      return new Response(
+        JSON.stringify({
+          service: "nat4punch-signal",
+          version: "0.2.0-mesh",
+          status: "ok",
+          max_peers_per_room: MAX_PEERS_PER_ROOM,
+          subnet: "10.66.0.0/24",
+          usage: "Connect via WebSocket: wss://<host>/ws?room=<room_id>",
+        }),
+        { headers: { "content-type": "application/json" } }
+      );
+    }
+
+    if (url.pathname === "/ws") {
+      const upgradeHeader = request.headers.get("Upgrade");
+      if (!upgradeHeader || upgradeHeader.toLowerCase() !== "websocket") {
+        return new Response("Expected WebSocket upgrade", { status: 426 });
+      }
+
+      const room = url.searchParams.get("room")?.trim();
+      if (!room || room.length > 64) {
+        return new Response("Missing or invalid 'room' query parameter", { status: 400 });
+      }
+      const pass = url.searchParams.get("pass") ?? "";
+      // Derive isolated Durable Object key from SHA-256(room + "::" + pass)
+      const rawKey = new TextEncoder().encode(`${room}::${pass}`);
+      const hashBuf = await crypto.subtle.digest("SHA-256", rawKey);
+      const roomKey = Array.from(new Uint8Array(hashBuf))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+
+      const id = env.ROOMS.idFromName(roomKey);
+      const stub = env.ROOMS.get(id);
+      return stub.fetch(request);
+    }
+
+    return new Response("Not Found", { status: 404 });
+  },
+};
+
+export class PunchRoom implements DurableObject {
+  private state: DurableObjectState;
+
+  constructor(state: DurableObjectState) {
+    this.state = state;
+  }
+
+  /**
+   * Close and broadcast `peer_left` for any WebSocket that has missed keepalives
+   * for > PEER_STALE_TIMEOUT_MS (e.g. abrupt window close / network drop behind proxy).
+   */
+  private pruneStaleSockets(): WebSocket[] {
+    const now = Date.now();
+    const all = this.state.getWebSockets();
+    const alive: WebSocket[] = [];
+    const stale: Array<{ ws: WebSocket; info: PeerAttachment | null }> = [];
+
+    for (const ws of all) {
+      const att = ws.deserializeAttachment() as PeerAttachment | null;
+      const last = att?.lastSeen ?? att?.joinedAt ?? 0;
+      if (now - last > PEER_STALE_TIMEOUT_MS) {
+        stale.push({ ws, info: att });
+      } else {
+        alive.push(ws);
+      }
+    }
+
+    for (const item of stale) {
+      try {
+        item.ws.close(1001, "heartbeat timeout");
+      } catch {
+        // Ignore
+      }
+      if (item.info) {
+        const leftMsg = JSON.stringify({
+          type: "peer_left",
+          peer_id: item.info.peerId,
+          virtual_ip: item.info.virtualIp,
+        });
+        for (const peer of alive) {
+          try {
+            peer.send(leftMsg);
+          } catch {
+            // Ignore
+          }
+        }
+      }
+    }
+
+    return alive;
+  }
+
+  private allocateVirtualIp(existing: WebSocket[], requestedIp: string | null): string {
+    const used = new Set<string>();
+    for (const ws of existing) {
+      const att = ws.deserializeAttachment() as PeerAttachment | null;
+      if (att?.virtualIp) used.add(att.virtualIp);
+    }
+
+    // Honor requested 10.66.0.x if valid and unused
+    if (requestedIp && requestedIp.startsWith(SUBNET_PREFIX)) {
+      const last = Number(requestedIp.slice(SUBNET_PREFIX.length));
+      if (Number.isInteger(last) && last >= 1 && last <= 254 && !used.has(requestedIp)) {
+        return requestedIp;
+      }
+    }
+
+    for (let host = 1; host <= 254; host++) {
+      const candidate = `${SUBNET_PREFIX}${host}`;
+      if (!used.has(candidate)) {
+        return candidate;
+      }
+    }
+    return `${SUBNET_PREFIX}254`;
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const peerId = url.searchParams.get("peer") || crypto.randomUUID().slice(0, 8);
+    const requestedIp = url.searchParams.get("ip");
+
+    const existingSockets = this.pruneStaleSockets();
+    if (existingSockets.length >= MAX_PEERS_PER_ROOM) {
+      return new Response(`Room is full (max ${MAX_PEERS_PER_ROOM} peers)`, { status: 409 });
+    }
+
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+
+    const role: "initiator" | "responder" =
+      existingSockets.length === 0 ? "initiator" : "responder";
+    const virtualIp = this.allocateVirtualIp(existingSockets, requestedIp);
+
+    const now = Date.now();
+    const attachment: PeerAttachment = {
+      peerId,
+      role,
+      virtualIp,
+      joinedAt: now,
+      lastSeen: now,
+    };
+
+    const existingPeers: Array<{ peer_id: string; role: string; virtual_ip: string }> = [];
+    for (const ws of existingSockets) {
+      const att = ws.deserializeAttachment() as PeerAttachment | null;
+      if (att) {
+        existingPeers.push({
+          peer_id: att.peerId,
+          role: att.role,
+          virtual_ip: att.virtualIp,
+        });
+      }
+    }
+
+    this.state.acceptWebSocket(server);
+    server.serializeAttachment(attachment);
+
+    // Send Welcome with assigned virtual_ip and current peer roster
+    server.send(
+      JSON.stringify({
+        type: "welcome",
+        peer_id: peerId,
+        role,
+        virtual_ip: virtualIp,
+        peers_in_room: existingSockets.length + 1,
+        peers: existingPeers,
+      })
+    );
+
+    // Notify all existing peers that a new peer joined, and notify the new peer about existing ones
+    for (const other of existingSockets) {
+      const otherInfo = other.deserializeAttachment() as PeerAttachment | null;
+      try {
+        other.send(
+          JSON.stringify({
+            type: "peer_joined",
+            peer_id: peerId,
+            role,
+            virtual_ip: virtualIp,
+          })
+        );
+      } catch {
+        // Ignore stale socket
+      }
+      if (otherInfo) {
+        try {
+          server.send(
+            JSON.stringify({
+              type: "peer_joined",
+              peer_id: otherInfo.peerId,
+              role: otherInfo.role,
+              virtual_ip: otherInfo.virtualIp,
+            })
+          );
+        } catch {
+          // Ignore
+        }
+      }
+    }
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const sender = ws.deserializeAttachment() as PeerAttachment | null;
+    if (sender) {
+      sender.lastSeen = Date.now();
+      ws.serializeAttachment(sender);
+    }
+    const sockets = this.state.getWebSockets();
+
+    if (typeof message === "string") {
+      // Check if JSON signaling message is an app-level keepalive or specifies a target `to` peer_id
+      let targetPeerId: string | null = null;
+      let outText = message;
+      try {
+        const parsed = JSON.parse(message);
+        if (parsed && typeof parsed === "object") {
+          if (parsed.type === "keepalive") {
+            try {
+              ws.send(JSON.stringify({ type: "keepalive_ack" }));
+            } catch {
+              try { ws.close(1011, "stale"); } catch {}
+            }
+            // Opportunistically evict any dead peers that stopped sending keepalives
+            this.pruneStaleSockets();
+            return;
+          }
+          if (typeof parsed.to === "string" && parsed.to.length > 0) {
+            targetPeerId = parsed.to;
+          }
+          if (sender?.peerId && !parsed.from) {
+            parsed.from = sender.peerId;
+            outText = JSON.stringify(parsed);
+          }
+        }
+      } catch {
+        // Forward raw string if not JSON
+      }
+
+      for (const peer of sockets) {
+        if (peer === ws) continue;
+        if (targetPeerId) {
+          const info = peer.deserializeAttachment() as PeerAttachment | null;
+          if (info?.peerId !== targetPeerId) continue;
+        }
+        try {
+          peer.send(outText);
+        } catch {
+          try { peer.close(1011, "stale"); } catch {}
+        }
+      }
+      return;
+    }
+
+    // Binary frame relay: route N4P1 IpPacket by IPv4 destination header (bytes 13+16..13+20)
+    const bytes = new Uint8Array(message);
+    if (
+      bytes.length >= FRAME_HEADER_LEN + 20 &&
+      bytes[0] === MAGIC_0 &&
+      bytes[1] === MAGIC_1 &&
+      bytes[2] === MAGIC_2 &&
+      bytes[3] === MAGIC_3 &&
+      bytes[4] === FRAME_IP_PACKET &&
+      (bytes[FRAME_HEADER_LEN] >> 4) === 4
+    ) {
+      const d0 = bytes[FRAME_HEADER_LEN + 16];
+      const d1 = bytes[FRAME_HEADER_LEN + 17];
+      const d2 = bytes[FRAME_HEADER_LEN + 18];
+      const d3 = bytes[FRAME_HEADER_LEN + 19];
+      const dstIp = `${d0}.${d1}.${d2}.${d3}`;
+      const isBroadcastOrMulticast = d3 === 255 || (d0 >= 224 && d0 <= 239);
+
+      for (const peer of sockets) {
+        if (peer === ws) continue;
+        if (!isBroadcastOrMulticast) {
+          const info = peer.deserializeAttachment() as PeerAttachment | null;
+          if (info?.virtualIp !== dstIp) continue;
+        }
+        try {
+          peer.send(message);
+        } catch {
+          // Ignore
+        }
+      }
+      return;
+    }
+
+    // Fallback for non-IP binary frames (legacy 2-peer bench/tcp/udp relay)
+    for (const peer of sockets) {
+      if (peer !== ws) {
+        try {
+          peer.send(message);
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  }
+
+  async webSocketClose(ws: WebSocket): Promise<void> {
+    const info = ws.deserializeAttachment() as PeerAttachment | null;
+    const sockets = this.state.getWebSockets();
+    for (const peer of sockets) {
+      if (peer !== ws) {
+        try {
+          peer.send(
+            JSON.stringify({
+              type: "peer_left",
+              peer_id: info?.peerId ?? "peer",
+              virtual_ip: info?.virtualIp ?? "",
+            })
+          );
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  }
+
+  async webSocketError(ws: WebSocket): Promise<void> {
+    try {
+      ws.close(1011, "WebSocket error");
+    } catch {
+      // Ignore
+    }
+  }
+}

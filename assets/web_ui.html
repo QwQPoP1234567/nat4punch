@@ -1,0 +1,797 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>nat4punch — 多人 Mesh VPN &amp; NAT4 控制台</title>
+  <style>
+    :root {
+      --bg-light: #f4f6f9;
+      --bg-dark: #0f141c;
+      --card-light: #ffffff;
+      --card-dark: #171f2b;
+      --border-light: #dce3ec;
+      --border-dark: #283446;
+      --text-light: #16202e;
+      --text-dark: #e6edf7;
+      --muted-light: #5c6c80;
+      --muted-dark: #93a4bc;
+      --accent-light: #0d6efd;
+      --accent-dark: #4ea1ff;
+      --ok-light: #15803d;
+      --ok-dark: #4ade80;
+      --warn-light: #b45309;
+      --warn-dark: #fbbf24;
+      --err-light: #b91c1c;
+      --err-dark: #f87171;
+
+      --bg: var(--bg-light);
+      --card: var(--card-light);
+      --border: var(--border-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --accent: var(--accent-light);
+      --ok: var(--ok-light);
+      --warn: var(--warn-light);
+      --err: var(--err-light);
+      color-scheme: light dark;
+      accent-color: var(--accent);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --card: var(--card-dark);
+        --border: var(--border-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --accent: var(--accent-dark);
+        --ok: var(--ok-dark);
+        --warn: var(--warn-dark);
+        --err: var(--err-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --card: light-dark(var(--card-light), var(--card-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --ok: light-dark(var(--ok-light), var(--ok-dark));
+        --warn: light-dark(var(--warn-light), var(--warn-dark));
+        --err: light-dark(var(--err-light), var(--err-dark));
+      }
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+
+    header {
+      padding: 1rem 1.5rem;
+      background: var(--card);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 1.2rem;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .pill {
+      font-size: 0.78rem;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .pill.ok { color: var(--ok); border-color: var(--ok); }
+    .pill.warn { color: var(--warn); border-color: var(--warn); }
+    .pill.err { color: var(--err); border-color: var(--err); }
+    .pill.self { color: var(--accent); border-color: var(--accent); }
+    .vip-cell {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+    }
+    .copy-btn {
+      padding: 0.12rem 0.42rem;
+      font-size: 0.72rem;
+      font-weight: 600;
+      border-radius: 5px;
+    }
+    a.addr-link {
+      color: var(--accent);
+      text-decoration: none;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-weight: 600;
+    }
+    a.addr-link:hover {
+      text-decoration: underline;
+    }
+
+    main {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 1.25rem;
+      display: grid;
+      gap: 1rem;
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 0.85rem;
+    }
+    .stat-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.85rem 1rem;
+    }
+    .stat-label { font-size: 0.8rem; color: var(--muted); }
+    .stat-val { font-size: 1.05rem; font-weight: 700; margin-top: 0.25rem; word-break: break-all; }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1rem 1.2rem;
+    }
+    .card h2 {
+      margin: 0 0 0.85rem 0;
+      font-size: 1.02rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 0.75rem;
+    }
+    label.field {
+      display: flex;
+      flex-direction: column;
+      gap: 0.25rem;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+    input[type="text"], input[type="password"], select {
+      padding: 0.5rem 0.65rem;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 0.9rem;
+    }
+    .checks {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 1rem;
+      margin-top: 0.8rem;
+      font-size: 0.86rem;
+    }
+    .checks label { display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer; }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+      margin-top: 0.9rem;
+    }
+    button {
+      padding: 0.5rem 1rem;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-weight: 600;
+      font-size: 0.88rem;
+      cursor: pointer;
+    }
+    button.primary {
+      background: var(--accent);
+      color: #fff;
+      border-color: transparent;
+    }
+    button.danger {
+      color: var(--err);
+      border-color: var(--err);
+    }
+    button.sm {
+      padding: 0.25rem 0.55rem;
+      font-size: 0.78rem;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      max-block-size: min(420px, 60vh);
+      container-type: inline-size;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    table {
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 0.88rem;
+    }
+    caption {
+      text-align: left;
+      padding: 0.5rem 0.75rem;
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+    thead {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 1;
+      background: var(--card);
+    }
+    th, td {
+      padding: 0.55rem 0.75rem;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      white-space: nowrap;
+    }
+    tbody th {
+      position: sticky;
+      inset-inline-start: 0;
+      background: var(--card);
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+
+    @container (width < 580px) {
+      table, thead, tbody, tr, th, td { display: block; }
+      thead { display: none; }
+      tr { margin-block-end: 0.75rem; border-bottom: 2px solid var(--border); }
+      tbody th { position: static; background: var(--bg); }
+      td { white-space: normal; }
+    }
+
+    .log-box {
+      color-scheme: dark;
+      background: #0b0f16;
+      color: #d7e3f4;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 0.8rem;
+      line-height: 1.45;
+      padding: 0.75rem;
+      border-radius: 8px;
+      height: 280px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+      margin: 0;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.6rem;
+    }
+    .toast {
+      font-size: 0.84rem;
+      color: var(--accent);
+      min-height: 1.2rem;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>
+      nat4punch 控制台
+      <span id="run-badge" class="pill">未连接</span>
+    </h1>
+    <div id="log-file-badge" class="pill">日志文件: -</div>
+  </header>
+
+  <main>
+    <section class="stats-grid" aria-label="核心状态指标">
+      <div class="stat-card">
+        <div class="stat-label">本机虚拟 IP</div>
+        <div class="stat-val" id="st-vip">-</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">本机 NAT4 类型</div>
+        <div class="stat-val" id="st-nat">未检测</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">当前房间 / 节点 ID</div>
+        <div class="stat-val" id="st-room">-</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">端到端加密 / 中继策略</div>
+        <div class="stat-val" id="st-relay">ChaCha20-Poly1305 · 纯直连</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>
+        <span>房间与加密组网配置</span>
+        <span id="msg-toast" class="toast"></span>
+      </h2>
+      <div class="form-grid">
+        <label class="field">
+          房间号 (Room)
+          <input id="cfg-room" type="text" value="mynet" placeholder="输入房间号">
+        </label>
+        <label class="field">
+          房间密码 (Password，相同房间+密码才能匹配)
+          <input id="cfg-pass" type="password" value="" placeholder="设置共享密钥密码">
+        </label>
+        <label class="field">
+          固定虚拟 IP (留空自动分配 10.66.0.x)
+          <input id="cfg-ip" type="text" value="" placeholder="例如 10.66.0.10">
+        </label>
+        <label class="field">
+          NAT4 打洞强度
+          <select id="cfg-preset">
+            <option value="aggressive" selected>激进模式 (512 Socket × 3 波)</option>
+            <option value="extreme">极限狂暴 (1024 Socket × 5 波)</option>
+            <option value="mild">温和模式 (256 Socket × 2 波)</option>
+          </select>
+        </label>
+        <label class="field" style="grid-column: 1 / -1;">
+          信令 WebSocket 地址
+          <input id="cfg-signal" type="text" value="wss://p2p2-q.8615768.xyz/ws">
+        </label>
+      </div>
+      <div class="checks">
+        <label><input id="cfg-ipv6" type="checkbox" checked> 启用 IPv6 直连</label>
+        <label><input id="cfg-upnp" type="checkbox" checked> 启用 UPnP / NAT-PMP 自动映射</label>
+        <label><input id="cfg-relay" type="checkbox"> 启用 Worker 中继兜底 (默认关闭，仅直连)</label>
+      </div>
+      <div class="actions">
+        <button id="btn-start" class="primary" onclick="startVpn()">启动虚拟局域网 (Mesh VPN)</button>
+        <button id="btn-stop" class="danger" onclick="stopVpn()">断开停止</button>
+        <button id="btn-probe" onclick="runProbe()">检测本机 NAT4 / IPv6</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>
+        <span>房间在线成员 &amp; 5s Ping 实时监控</span>
+        <span id="peer-count" class="pill">0 人在线</span>
+      </h2>
+      <div tabindex="0" role="region" aria-labelledby="peers-caption" class="table-wrapper">
+        <table>
+          <caption id="peers-caption">每 5 秒自动发送 Ping 测试延迟与丢包率</caption>
+          <thead>
+            <tr>
+              <th scope="col">虚拟 IP</th>
+              <th scope="col">节点 ID</th>
+              <th scope="col">链路状态</th>
+              <th scope="col">打洞策略</th>
+              <th scope="col">对端地址</th>
+              <th scope="col">5s Ping RTT</th>
+              <th scope="col">丢包率</th>
+              <th scope="col">快捷操作</th>
+            </tr>
+          </thead>
+          <tbody id="peers-tbody">
+            <tr><td colspan="8" style="color:var(--muted)">暂无其他在线成员，加入房间后自动显示</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>
+        <span>端口转发管理 (支持 虚拟局域网 ↔ 本地局域网 双向转发)</span>
+        <span id="fwd-toast" class="toast"></span>
+      </h2>
+      <div style="font-size:0.8rem;color:var(--muted);margin-bottom:0.75rem;">
+        例1：把局域网设备共享给虚拟网好友 → 本地监听填 <code>0.0.0.0:5000</code>，转发目标填 <code>192.168.3.2:5000</code>（好友访问 <code>你的虚拟IP:5000</code>）<br>
+        例2：把虚拟网好友映射到本机/局域网 → 本地监听填 <code>0.0.0.0:13389</code>，转发目标填 <code>10.66.0.2:3389</code>
+      </div>
+      <div class="form-grid" style="margin-bottom:0.75rem;">
+        <label class="field">
+          协议
+          <select id="fwd-proto">
+            <option value="tcp">TCP</option>
+            <option value="udp">UDP</option>
+          </select>
+        </label>
+        <label class="field">
+          本机监听地址或端口 (必须是本机 IP 或 0.0.0.0)
+          <input id="fwd-listen" type="text" placeholder="如 0.0.0.0:5000 或 5000">
+        </label>
+        <label class="field">
+          转发目标 IP:端口 (局域网设备或虚拟 IP)
+          <input id="fwd-target" type="text" placeholder="如 192.168.3.2:5000 或 10.66.0.2:3389">
+        </label>
+        <div style="display:flex;align-items:flex-end;">
+          <button class="primary" onclick="addForward()" style="width:100%;">添加端口转发</button>
+        </div>
+      </div>
+      <div tabindex="0" role="region" aria-labelledby="fwd-caption" class="table-wrapper">
+        <table>
+          <caption id="fwd-caption">当前运行中的本地端口转发规则</caption>
+          <thead>
+            <tr>
+              <th scope="col">ID</th>
+              <th scope="col">协议</th>
+              <th scope="col">本地监听</th>
+              <th scope="col">转发目标</th>
+              <th scope="col">操作</th>
+            </tr>
+          </thead>
+          <tbody id="fwd-tbody">
+            <tr><td colspan="5" style="color:var(--muted)">暂无转发规则</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>
+        <span>房间内所有成员的端口转发（点击链接一键访问）</span>
+        <span id="room-fwd-count" class="pill">0 条服务</span>
+      </h2>
+      <div tabindex="0" role="region" aria-labelledby="room-fwd-caption" class="table-wrapper">
+        <table>
+          <caption id="room-fwd-caption">房间内所有在线成员共享的端口转发列表：直接点击地址一键打开，点旁边按钮复制 IP:端口</caption>
+          <thead>
+            <tr>
+              <th scope="col">所属节点</th>
+              <th scope="col">协议</th>
+              <th scope="col">访问地址 (一键访问 / 复制)</th>
+              <th scope="col">转发目标</th>
+            </tr>
+          </thead>
+          <tbody id="room-fwd-tbody">
+            <tr><td colspan="4" style="color:var(--muted)">暂无房间成员共享的端口转发</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2><span>实时状态日志</span></h2>
+      <div class="toolbar">
+        <input id="log-filter" type="text" placeholder="关键词过滤日志..." style="flex:1;min-width:180px;" oninput="renderLogs()">
+        <label style="font-size:0.84rem;display:inline-flex;align-items:center;gap:0.3rem;">
+          <input id="log-autoscroll" type="checkbox" checked> 自动滚到底部
+        </label>
+        <button class="sm" onclick="clearLogs()">清空视图</button>
+      </div>
+      <pre id="log-box" class="log-box">等待日志输出...</pre>
+    </section>
+  </main>
+
+  <script>
+    let allLogs = [];
+
+    function toast(msg) {
+      document.getElementById('msg-toast').textContent = msg;
+    }
+
+    async function copyIp(ip, btn) {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(ip);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = ip;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+        }
+        toast('已复制虚拟 IP: ' + ip);
+        if (btn) {
+          const old = btn.textContent;
+          btn.textContent = '已复制';
+          setTimeout(() => { btn.textContent = old; }, 1200);
+        }
+      } catch (e) {
+        toast('复制失败: ' + e);
+      }
+    }
+
+    async function loadSavedConfig() {
+      try {
+        const cfg = await api('/api/config');
+        if (cfg && typeof cfg === 'object') {
+          if (cfg.room != null) document.getElementById('cfg-room').value = cfg.room;
+          if (cfg.password != null) document.getElementById('cfg-pass').value = cfg.password;
+          if (cfg.ip != null) document.getElementById('cfg-ip').value = cfg.ip;
+          if (cfg.signal) document.getElementById('cfg-signal').value = cfg.signal;
+          if (cfg.preset) document.getElementById('cfg-preset').value = cfg.preset;
+          document.getElementById('cfg-ipv6').checked = !cfg.disable_ipv6;
+          document.getElementById('cfg-upnp').checked = !cfg.disable_upnp;
+          document.getElementById('cfg-relay').checked = !!cfg.enable_relay;
+        }
+      } catch (_) {}
+    }
+
+    function fillForwardTarget(vip) {
+      document.getElementById('fwd-target').value = vip + ':3389';
+      document.getElementById('fwd-listen').focus();
+      toast('已填入目标 ' + vip + ':3389，请按需修改端口');
+    }
+
+    async function api(path, method = 'GET', body = null) {
+      const opts = { method, headers: {} };
+      if (body !== null) {
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(body);
+      }
+      const res = await fetch(path, opts);
+      return await res.json();
+    }
+
+    async function startVpn() {
+      const payload = {
+        room: document.getElementById('cfg-room').value.trim(),
+        password: document.getElementById('cfg-pass').value,
+        ip: document.getElementById('cfg-ip').value.trim(),
+        signal: document.getElementById('cfg-signal').value.trim(),
+        preset: document.getElementById('cfg-preset').value,
+        disable_ipv6: !document.getElementById('cfg-ipv6').checked,
+        disable_upnp: !document.getElementById('cfg-upnp').checked,
+        enable_relay: document.getElementById('cfg-relay').checked,
+      };
+      toast('正在启动虚拟网卡并加入房间...');
+      const res = await api('/api/vpn/start', 'POST', payload);
+      toast(res.ok ? '已下发启动指令，请观察下方实时日志' : ('启动失败: ' + res.error));
+      refreshAll();
+    }
+
+    async function stopVpn() {
+      await api('/api/vpn/stop', 'POST', {});
+      toast('已停止 Mesh VPN');
+      refreshAll();
+    }
+
+    async function runProbe() {
+      const btn = document.getElementById('btn-probe');
+      btn.disabled = true;
+      toast('正在并发探测 10 组公共 STUN、IPv6 与 UPnP...');
+      try {
+        const p = await api('/api/probe', 'POST', {});
+        toast('探测完成: ' + JSON.stringify(p.nat_type) + ' | IPv6=' + (p.public_ipv6 || '无'));
+        refreshAll();
+      } catch (e) {
+        toast('探测失败: ' + e);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function fwdToast(msg, isErr = false) {
+      const el = document.getElementById('fwd-toast');
+      el.textContent = msg;
+      el.style.color = isErr ? 'var(--err)' : 'var(--ok)';
+    }
+
+    async function addForward() {
+      const res = await api('/api/forwards/add', 'POST', {
+        proto: document.getElementById('fwd-proto').value,
+        listen: document.getElementById('fwd-listen').value.trim(),
+        target: document.getElementById('fwd-target').value.trim(),
+      });
+      if (res.id) {
+        const msg = '已添加端口转发 #' + res.id + ' (' + res.listen + ' → ' + res.target + ')';
+        toast(msg);
+        fwdToast(msg, false);
+        document.getElementById('fwd-listen').value = '';
+      } else {
+        const msg = '添加失败: ' + (res.error || '未知错误');
+        toast(msg);
+        fwdToast(msg, true);
+      }
+      refreshAll();
+    }
+
+    async function removeForward(id) {
+      await api('/api/forwards/remove', 'POST', { id });
+      const msg = '已移除端口转发 #' + id;
+      toast(msg);
+      fwdToast(msg, false);
+      refreshAll();
+    }
+
+    async function clearLogs() {
+      await api('/api/logs/clear', 'POST', {});
+      allLogs = [];
+      renderLogs();
+    }
+
+    function esc(s) {
+      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function cnLinkMode(mode) {
+      const map = {
+        LOCAL: '本机',
+        DIRECT: 'P2P 直连',
+        RELAY: '中继转发',
+        PUNCHING: '打洞中...',
+        FAILED: '连接失败',
+        OFFLINE: '已离线',
+      };
+      return map[mode] || mode;
+    }
+
+    function cnStrategy(s) {
+      if (!s) return '-';
+      const map = {
+        'LAN-Direct': '同局域网直连',
+        'IPv6-Direct': 'IPv6 直连',
+        'UPnP/NAT-PMP': 'UPnP/NAT-PMP 映射直连',
+        'Cone/Predict-Direct': '锥形/端口预测直连',
+        'Dual-NAT4-PortPrediction-Matrix': '双 NAT4 端口预测矩阵',
+        'NAT4-PBA-BlockStrike': 'NAT4 端口块(PBA)定向扫射',
+        'NAT4-SuperBirthday-PortSpray': 'NAT4 超级生日攻击扫射',
+        'WSS-Relay': 'Worker 中继转发',
+        'NAT4 Punching': '正在执行 NAT4 激进打洞...',
+      };
+      return map[s] || s;
+    }
+
+    function cnNatType(raw) {
+      if (!raw || raw === '未检测') return '未检测';
+      if (raw === 'Cone') return '锥形 NAT (NAT1~3)';
+      if (raw === 'SymmetricRandom') return '对称 NAT4 (全范围随机)';
+      if (raw === 'Unknown') return '未知';
+      let m = raw.match(/SymmetricEasyInc\s*\{\s*step:\s*(\d+)\s*\}/);
+      if (m) return '对称 NAT4 (递增步长 +' + m[1] + ')';
+      m = raw.match(/SymmetricEasyDec\s*\{\s*step:\s*(\d+)\s*\}/);
+      if (m) return '对称 NAT4 (递减步长 -' + m[1] + ')';
+      m = raw.match(/SymmetricPortBlock\s*\{\s*min_port:\s*(\d+),\s*max_port:\s*(\d+)\s*\}/);
+      if (m) return '对称 NAT4 (端口块 ' + m[1] + '..' + m[2] + ')';
+      return raw;
+    }
+
+    function renderLogs() {
+      const kw = document.getElementById('log-filter').value.trim().toLowerCase();
+      const box = document.getElementById('log-box');
+      const filtered = kw ? allLogs.filter(l => l.toLowerCase().includes(kw)) : allLogs;
+      box.textContent = filtered.length ? filtered.join('\n') : '暂无匹配日志';
+      if (document.getElementById('log-autoscroll').checked) {
+        box.scrollTop = box.scrollHeight;
+      }
+    }
+
+    async function refreshAll() {
+      try {
+        const [st, logs] = await Promise.all([api('/api/status'), api('/api/logs')]);
+        const badge = document.getElementById('run-badge');
+        badge.textContent = st.running ? '运行中' : '未连接';
+        badge.className = 'pill ' + (st.running ? 'ok' : '');
+        document.getElementById('log-file-badge').textContent = '日志文件: ' + (st.log_file || '-');
+        document.getElementById('st-vip').textContent = st.my_virtual_ip ? (st.my_virtual_ip + '/24') : '-';
+        document.getElementById('st-nat').textContent = cnNatType(st.local_nat_type);
+        document.getElementById('st-room').textContent = st.room ? (st.room + ' (' + st.my_peer_id + ')') : '-';
+        document.getElementById('st-relay').textContent =
+          (st.e2ee || 'ChaCha20-Poly1305 (E2EE)') + ' · ' + (st.relay_enabled ? '中继已开启' : '纯直连');
+
+        const peers = st.peers || [];
+        const hasSelf = Boolean(st.running && st.my_virtual_ip);
+        const totalOnline = (hasSelf ? 1 : 0) + peers.length;
+        document.getElementById('peer-count').textContent = totalOnline + ' 人在线';
+        const ptbody = document.getElementById('peers-tbody');
+        const rows = [];
+        if (hasSelf) {
+          rows.push(`<tr>
+            <th scope="row">
+              <span class="vip-cell">
+                <span>${esc(st.my_virtual_ip)}</span>
+                <span class="pill self">本机</span>
+                <button class="copy-btn" onclick="copyIp('${esc(st.my_virtual_ip)}', this)">复制</button>
+              </span>
+            </th>
+            <td>${esc(st.my_peer_id || '-')}</td>
+            <td><span class="pill self">${esc(cnLinkMode('LOCAL'))}</span></td>
+            <td>${esc(cnNatType(st.local_nat_type))}</td>
+            <td>本机虚拟网卡 (nat4punch)</td>
+            <td>0.0 ms</td>
+            <td>0.0%</td>
+            <td style="color:var(--muted)">本机</td>
+          </tr>`);
+        }
+        for (const p of peers) {
+          const cls = p.link_mode === 'DIRECT' ? 'ok' : (p.link_mode === 'FAILED' ? 'err' : 'warn');
+          const rtt = p.rtt_ms != null ? p.rtt_ms.toFixed(1) + ' ms' : '-';
+          const loss = p.ping_sent > 0 ? p.loss_pct.toFixed(1) + '% (' + p.ping_recv + '/' + p.ping_sent + ')' : '-';
+          rows.push(`<tr>
+            <th scope="row">
+              <span class="vip-cell">
+                <span>${esc(p.virtual_ip)}</span>
+                <button class="copy-btn" onclick="copyIp('${esc(p.virtual_ip)}', this)">复制</button>
+              </span>
+            </th>
+            <td>${esc(p.peer_id)}</td>
+            <td><span class="pill ${cls}">${esc(cnLinkMode(p.link_mode))}</span></td>
+            <td>${esc(cnStrategy(p.strategy))}</td>
+            <td>${esc(p.endpoint)}</td>
+            <td>${esc(rtt)}</td>
+            <td>${esc(loss)}</td>
+            <td><button class="sm" onclick="fillForwardTarget('${esc(p.virtual_ip)}')">转发到此节点</button></td>
+          </tr>`);
+        }
+        if (!rows.length) {
+          ptbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted)">暂无在线成员，启动虚拟局域网后自动显示</td></tr>';
+        } else {
+          ptbody.innerHTML = rows.join('');
+        }
+
+        const fwds = st.forwards || [];
+        const ftbody = document.getElementById('fwd-tbody');
+        if (!fwds.length) {
+          ftbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">暂无转发规则</td></tr>';
+        } else {
+          ftbody.innerHTML = fwds.map(f => `<tr>
+            <th scope="row">#${f.id}</th>
+            <td>${esc(f.proto.toUpperCase())}</td>
+            <td>${esc(f.listen)}</td>
+            <td>${esc(f.target)}</td>
+            <td><button class="sm danger" onclick="removeForward(${f.id})">停止</button></td>
+          </tr>`).join('');
+        }
+
+        const roomFwds = st.room_forwards || [];
+        document.getElementById('room-fwd-count').textContent = roomFwds.length + ' 条服务';
+        const rftbody = document.getElementById('room-fwd-tbody');
+        if (!roomFwds.length) {
+          rftbody.innerHTML = '<tr><td colspan="4" style="color:var(--muted)">暂无房间成员共享的端口转发</td></tr>';
+        } else {
+          rftbody.innerHTML = roomFwds.map(rf => {
+            const scheme = rf.port === 443 ? 'https' : 'http';
+            const url = scheme + '://' + rf.access_addr;
+            const ownerBadge = rf.is_self ? '<span class="pill self">本机</span>' : '';
+            return `<tr>
+              <th scope="row">
+                <span class="vip-cell">
+                  <span>${esc(rf.owner_virtual_ip)}</span>
+                  ${ownerBadge}
+                </span>
+              </th>
+              <td>${esc(rf.proto.toUpperCase())}</td>
+              <td>
+                <span class="vip-cell">
+                  <a class="addr-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="点击一键访问 ${esc(url)}">${esc(rf.access_addr)}</a>
+                  <button class="copy-btn" onclick="copyIp('${esc(rf.access_addr)}', this)">复制</button>
+                </span>
+              </td>
+              <td>${esc(rf.target)}</td>
+            </tr>`;
+          }).join('');
+        }
+
+        allLogs = logs || [];
+        renderLogs();
+      } catch (_) {}
+    }
+
+    loadSavedConfig().then(refreshAll);
+    setInterval(refreshAll, 2000);
+  </script>
+</body>
+</html>
