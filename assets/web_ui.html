@@ -263,11 +263,68 @@
     }
 
     @container (width < 580px) {
-      table, thead, tbody, tr, th, td { display: block; }
+      table, thead, tbody, tr, th, td { display: block; width: 100%; }
       thead { display: none; }
-      tr { margin-block-end: 0.75rem; border-bottom: 2px solid var(--border); }
-      tbody th { position: static; background: var(--bg); }
-      td { white-space: normal; }
+      tbody tr {
+        margin: 0.6rem;
+        width: calc(100% - 1.2rem);
+        border: 1px solid var(--border);
+        border-radius: 9px;
+        background: var(--bg);
+        overflow: hidden;
+      }
+      tbody th {
+        position: static;
+        background: var(--card);
+        border-bottom: 1px solid var(--border);
+        padding: 0.6rem 0.75rem;
+        white-space: normal;
+      }
+      tbody td {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding: 0.45rem 0.75rem;
+        white-space: normal;
+        word-break: break-all;
+        text-align: right;
+        font-size: 0.84rem;
+      }
+      tbody td:last-child { border-bottom: none; }
+      tbody td[data-label]::before {
+        content: attr(data-label);
+        color: var(--muted);
+        font-weight: 600;
+        text-align: left;
+        flex-shrink: 0;
+      }
+      tbody td[colspan] {
+        display: block;
+        text-align: center;
+        padding: 1rem 0.75rem;
+      }
+    }
+
+    @media (max-width: 640px) {
+      header { padding: 0.75rem 0.9rem; gap: 0.45rem; }
+      header h1 { font-size: 1.05rem; }
+      #log-file-badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.72rem; }
+      main { padding: 0.75rem; gap: 0.75rem; }
+      .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.55rem; }
+      .stat-card { padding: 0.65rem 0.75rem; }
+      .stat-label { font-size: 0.74rem; }
+      .stat-val { font-size: 0.9rem; }
+      .card { padding: 0.85rem; border-radius: 10px; }
+      .card h2 { flex-wrap: wrap; font-size: 0.96rem; margin-bottom: 0.65rem; }
+      .form-grid { grid-template-columns: 1fr; gap: 0.6rem; }
+      input[type="text"], input[type="password"], select { font-size: 16px; min-height: 42px; }
+      .checks { flex-direction: column; gap: 0.55rem; }
+      .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; }
+      .actions button.primary { grid-column: 1 / -1; min-height: 44px; }
+      .actions button { min-height: 40px; padding: 0.5rem 0.6rem; }
+      .table-wrapper { max-block-size: none; }
+      .log-box { height: 210px; font-size: 0.74rem; }
     }
 
     .log-box {
@@ -707,13 +764,13 @@
                 <button class="copy-btn" onclick="copyIp('${esc(st.my_virtual_ip)}', this)">复制</button>
               </span>
             </th>
-            <td>${esc(st.my_peer_id || '-')}</td>
-            <td><span class="pill self">${esc(cnLinkMode('LOCAL'))}</span></td>
-            <td>${esc(cnNatType(st.local_nat_type))}</td>
-            <td>本机虚拟网卡 (nat4punch)</td>
-            <td>0.0 ms</td>
-            <td>0.0%</td>
-            <td style="color:var(--muted)">本机</td>
+            <td data-label="节点 ID">${esc(st.my_peer_id || '-')}</td>
+            <td data-label="链路状态"><span class="pill self">${esc(cnLinkMode('LOCAL'))}</span></td>
+            <td data-label="打洞策略">${esc(cnNatType(st.local_nat_type))}</td>
+            <td data-label="对端地址">本机虚拟网卡 (nat4punch)</td>
+            <td data-label="5s Ping RTT">0.0 ms</td>
+            <td data-label="丢包率">0.0%</td>
+            <td data-label="操作" style="color:var(--muted)">本机</td>
           </tr>`);
         }
         for (const p of peers) {
@@ -727,13 +784,13 @@
                 <button class="copy-btn" onclick="copyIp('${esc(p.virtual_ip)}', this)">复制</button>
               </span>
             </th>
-            <td>${esc(p.peer_id)}</td>
-            <td><span class="pill ${cls}">${esc(cnLinkMode(p.link_mode))}</span></td>
-            <td>${esc(cnStrategy(p.strategy))}</td>
-            <td>${esc(p.endpoint)}</td>
-            <td>${esc(rtt)}</td>
-            <td>${esc(loss)}</td>
-            <td><button class="sm" onclick="fillForwardTarget('${esc(p.virtual_ip)}')">转发到此节点</button></td>
+            <td data-label="节点 ID">${esc(p.peer_id)}</td>
+            <td data-label="链路状态"><span class="pill ${cls}">${esc(cnLinkMode(p.link_mode))}</span></td>
+            <td data-label="打洞策略">${esc(cnStrategy(p.strategy))}</td>
+            <td data-label="对端地址">${esc(p.endpoint)}</td>
+            <td data-label="5s Ping RTT">${esc(rtt)}</td>
+            <td data-label="丢包率">${esc(loss)}</td>
+            <td data-label="快捷操作"><button class="sm" onclick="fillForwardTarget('${esc(p.virtual_ip)}')">转发到此节点</button></td>
           </tr>`);
         }
         if (!rows.length) {
@@ -748,11 +805,11 @@
           ftbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">暂无转发规则</td></tr>';
         } else {
           ftbody.innerHTML = fwds.map(f => `<tr>
-            <th scope="row">#${f.id}</th>
-            <td>${esc(f.proto.toUpperCase())}</td>
-            <td>${esc(f.listen)}</td>
-            <td>${esc(f.target)}</td>
-            <td><button class="sm danger" onclick="removeForward(${f.id})">停止</button></td>
+            <th scope="row">规则 #${f.id} (${esc(f.proto.toUpperCase())})</th>
+            <td data-label="协议">${esc(f.proto.toUpperCase())}</td>
+            <td data-label="本地监听">${esc(f.listen)}</td>
+            <td data-label="转发目标">${esc(f.target)}</td>
+            <td data-label="操作"><button class="sm danger" onclick="removeForward(${f.id})">停止</button></td>
           </tr>`).join('');
         }
 
@@ -773,14 +830,14 @@
                   ${ownerBadge}
                 </span>
               </th>
-              <td>${esc(rf.proto.toUpperCase())}</td>
-              <td>
+              <td data-label="协议">${esc(rf.proto.toUpperCase())}</td>
+              <td data-label="访问地址">
                 <span class="vip-cell">
                   <a class="addr-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="点击一键访问 ${esc(url)}">${esc(rf.access_addr)}</a>
                   <button class="copy-btn" onclick="copyIp('${esc(rf.access_addr)}', this)">复制</button>
                 </span>
               </td>
-              <td>${esc(rf.target)}</td>
+              <td data-label="转发目标">${esc(rf.target)}</td>
             </tr>`;
           }).join('');
         }
