@@ -32,7 +32,11 @@ chmod 0666 /dev/net/tun
 insmod /lib/modules/tun.ko 2>/dev/null || modprobe tun 2>/dev/null || true
 if command -v setcap >/dev/null 2>&1; then
     setcap cap_net_admin,cap_net_raw+ep /var/packages/nat4punch/target/bin/nat4punch 2>/dev/null || true
+else
+    chown root:root /var/packages/nat4punch/target/bin/nat4punch
+    chmod 4755 /var/packages/nat4punch/target/bin/nat4punch
 fi
+synopkg restart nat4punch 2>/dev/null || true
 echo "nat4punch DSM 7 TUN permissions configured successfully."
 EOF
 chmod 755 "$PKG_DIR/bin/configure-host"

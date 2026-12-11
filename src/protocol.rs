@@ -82,6 +82,19 @@ pub struct SharedForwardInfo {
     pub target: String,
 }
 
+/// Link quality metrics for a single DIRECT neighbor edge (used by 5-hop Dijkstra Mesh routing).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeighborLink {
+    pub ip: String,
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub loss_pct: f64,
+    /// Rolling 5-second throughput load in KB/s (used to balance bandwidth across relays).
+    #[serde(default)]
+    pub load_kbps: u32,
+}
+
 /// JSON signaling messages exchanged over Cloudflare Worker WebSocket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -151,11 +164,13 @@ pub enum SignalMsg {
         #[serde(default)]
         peers: Vec<PeerSummary>,
     },
-    /// Broadcast this peer's currently DIRECT-connected virtual IPs so others can route 2-hop (A->B->C).
+    /// Broadcast this peer's currently DIRECT-connected virtual IPs + link metrics for up to 5-hop Mesh routing.
     DirectNeighbors {
         virtual_ip: String,
         #[serde(default)]
         direct_ips: Vec<String>,
+        #[serde(default)]
+        links: Vec<NeighborLink>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,6 +212,8 @@ pub enum FrameType {
     TcpClose = 0x43,
     /// Raw IPv4 packet for Virtual Network Adapter (Mesh VPN TUN)
     IpPacket = 0x50,
+    /// Multi-hop Mesh IPv4 packet with 1-byte Hop-TTL prefix (`[ttl, ipv4_pkt...]`, max 5 hops)
+    MeshIp = 0x51,
 }
 
 impl TryFrom<u8> for FrameType {
@@ -217,6 +234,7 @@ impl TryFrom<u8> for FrameType {
             0x42 => Ok(Self::TcpAck),
             0x43 => Ok(Self::TcpClose),
             0x50 => Ok(Self::IpPacket),
+            0x51 => Ok(Self::MeshIp),
             _ => Err(()),
         }
     }

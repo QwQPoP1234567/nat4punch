@@ -21,6 +21,7 @@ const MAGIC_1 = 0x34; // '4'
 const MAGIC_2 = 0x50; // 'P'
 const MAGIC_3 = 0x31; // '1'
 const FRAME_IP_PACKET = 0x50;
+const FRAME_MESH_IP = 0x51;
 const FRAME_HEADER_LEN = 13;
 
 /**
@@ -81,6 +82,8 @@ export default {
 
 export class PunchRoom implements DurableObject {
   private state: DurableObjectState;
+  /** Latest Link-State `direct_neighbors` JSON per peerId for instant 5-hop Mesh bootstrap. */
+  private neighborCache: Map<string, string> = new Map();
 
   constructor(state: DurableObjectState) {
     this.state = state;
@@ -142,6 +145,7 @@ export class PunchRoom implements DurableObject {
         // Ignore
       }
       if (item.info) {
+        this.neighborCache.delete(item.info.peerId);
         const leftMsg = JSON.stringify({
           type: "peer_left",
           peer_id: item.info.peerId,
@@ -327,6 +331,20 @@ export class PunchRoom implements DurableObject {
       }
     }
 
+    // Push cached 5-hop Link-State neighbor maps immediately to the newly joined peer
+    for (const [pid, cachedMsg] of this.neighborCache.entries()) {
+      if (pid === peerId) continue;
+      if (existingSockets.some((s) => (s.deserializeAttachment() as PeerAttachment | null)?.peerId === pid)) {
+        try {
+          server.send(cachedMsg);
+        } catch {
+          // Ignore
+        }
+      } else {
+        this.neighborCache.delete(pid);
+      }
+    }
+
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -376,6 +394,9 @@ export class PunchRoom implements DurableObject {
             parsed.from = sender.peerId;
             outText = JSON.stringify(parsed);
           }
+          if (parsed.type === "direct_neighbors" && sender?.peerId) {
+            this.neighborCache.set(sender.peerId, outText);
+          }
         }
       } catch {
         // Forward raw string if not JSON
@@ -404,29 +425,31 @@ export class PunchRoom implements DurableObject {
       bytes[1] === MAGIC_1 &&
       bytes[2] === MAGIC_2 &&
       bytes[3] === MAGIC_3 &&
-      bytes[4] === FRAME_IP_PACKET &&
-      (bytes[FRAME_HEADER_LEN] >> 4) === 4
+      (bytes[4] === FRAME_IP_PACKET || bytes[4] === FRAME_MESH_IP)
     ) {
-      const d0 = bytes[FRAME_HEADER_LEN + 16];
-      const d1 = bytes[FRAME_HEADER_LEN + 17];
-      const d2 = bytes[FRAME_HEADER_LEN + 18];
-      const d3 = bytes[FRAME_HEADER_LEN + 19];
-      const dstIp = `${d0}.${d1}.${d2}.${d3}`;
-      const isBroadcastOrMulticast = d3 === 255 || (d0 >= 224 && d0 <= 239);
+      const ipOffset = bytes[4] === FRAME_MESH_IP ? FRAME_HEADER_LEN + 1 : FRAME_HEADER_LEN;
+      if (bytes.length >= ipOffset + 20 && (bytes[ipOffset] >> 4) === 4) {
+        const d0 = bytes[ipOffset + 16];
+        const d1 = bytes[ipOffset + 17];
+        const d2 = bytes[ipOffset + 18];
+        const d3 = bytes[ipOffset + 19];
+        const dstIp = `${d0}.${d1}.${d2}.${d3}`;
+        const isBroadcastOrMulticast = d3 === 255 || (d0 >= 224 && d0 <= 239);
 
-      for (const peer of sockets) {
-        if (peer === ws) continue;
-        if (!isBroadcastOrMulticast) {
-          const info = peer.deserializeAttachment() as PeerAttachment | null;
-          if (info?.virtualIp !== dstIp) continue;
+        for (const peer of sockets) {
+          if (peer === ws) continue;
+          if (!isBroadcastOrMulticast) {
+            const info = peer.deserializeAttachment() as PeerAttachment | null;
+            if (info?.virtualIp !== dstIp) continue;
+          }
+          try {
+            peer.send(message);
+          } catch {
+            // Ignore
+          }
         }
-        try {
-          peer.send(message);
-        } catch {
-          // Ignore
-        }
+        return;
       }
-      return;
     }
 
     // Fallback for non-IP binary frames (legacy 2-peer bench/tcp/udp relay)
@@ -452,6 +475,9 @@ export class PunchRoom implements DurableObject {
         return a?.peerId === info.peerId;
       });
     if (!replaced) {
+      if (info?.peerId) {
+        this.neighborCache.delete(info.peerId);
+      }
       for (const peer of sockets) {
         try {
           peer.send(

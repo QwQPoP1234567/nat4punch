@@ -321,46 +321,146 @@ pub fn open_tun_device(adapter_name: &str, virtual_ip: Ipv4Addr, mtu: u16) -> Re
         .unwrap_or(libc::IFNAMSIZ);
     let actual_name = String::from_utf8_lossy(&ifr.ifr_name[..actual_name_end]).to_string();
 
-    // Configure IPv4 & MTU via `ip` (modern Linux / DSM 7), falling back to `ifconfig` (BusyBox / older DSM)
-    let cidr = format!("{}/24", virtual_ip);
-    let mtu_str = mtu.to_string();
-    let ip_ok = Command::new("ip")
-        .args(["addr", "replace", &cidr, "dev", &actual_name])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-        && Command::new("ip")
-            .args(["link", "set", "dev", &actual_name, "mtu", &mtu_str, "up"])
+    // Configure IPv4, Netmask (/24), MTU, and UP directly in-process via Linux ioctl!
+    // Crucial on Synology DSM 7 where `setcap cap_net_admin+ep` grants CAP_NET_ADMIN to this
+    // process itself, but child processes (`ip`/`ifconfig`) do NOT inherit file capabilities.
+    let ioctl_ok = configure_linux_tun_ioctl(&actual_name, virtual_ip, mtu).is_ok();
+    if !ioctl_ok {
+        let cidr = format!("{}/24", virtual_ip);
+        let mtu_str = mtu.to_string();
+        let ip_ok = Command::new("ip")
+            .args(["addr", "replace", &cidr, "dev", &actual_name])
             .status()
             .map(|s| s.success())
-            .unwrap_or(false);
-
-    if !ip_ok {
-        let ifc_ok = Command::new("ifconfig")
-            .args([
-                &actual_name,
-                &virtual_ip.to_string(),
-                "netmask",
-                "255.255.255.0",
-                "mtu",
-                &mtu_str,
-                "up",
-            ])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !ifc_ok {
-            unsafe { libc::close(fd) };
-            return Err(anyhow!(
-                "配置 Linux/群晖 虚拟网卡 '{}' IP ({}/24) 失败，请确认已以 root 权限运行",
-                actual_name,
-                virtual_ip
-            ));
+            .unwrap_or(false)
+            && Command::new("ip")
+                .args(["link", "set", "dev", &actual_name, "mtu", &mtu_str, "up"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        if !ip_ok {
+            let ifc_ok = Command::new("ifconfig")
+                .args([
+                    &actual_name,
+                    &virtual_ip.to_string(),
+                    "netmask",
+                    "255.255.255.0",
+                    "mtu",
+                    &mtu_str,
+                    "up",
+                ])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ifc_ok {
+                unsafe { libc::close(fd) };
+                return Err(anyhow!(
+                    "配置 Linux/群晖 虚拟网卡 '{}' IP ({}/24) 失败，请确认已执行 configure-host 授予 CAP_NET_ADMIN 或以 root 运行",
+                    actual_name,
+                    virtual_ip
+                ));
+            }
         }
     }
 
     info!("Linux/群晖 虚拟网卡 '{}' 已就绪! 虚拟 IP = {}/24 (MTU {})", actual_name, virtual_ip, mtu);
     spawn_posix_tun_threads(fd, actual_name, virtual_ip)
+}
+
+#[cfg(target_os = "linux")]
+fn configure_linux_tun_ioctl(if_name: &str, ip: Ipv4Addr, mtu: u16) -> Result<()> {
+    const SIOCGIFFLAGS: libc::c_ulong = 0x8913;
+    const SIOCSIFFLAGS: libc::c_ulong = 0x8914;
+    const SIOCSIFADDR: libc::c_ulong = 0x8916;
+    const SIOCSIFNETMASK: libc::c_ulong = 0x891c;
+    const SIOCSIFMTU: libc::c_ulong = 0x8922;
+    const IFF_UP: libc::c_short = 0x1;
+    const IFF_RUNNING: libc::c_short = 0x40;
+
+    #[repr(C)]
+    struct IfReqAddr {
+        ifr_name: [u8; libc::IFNAMSIZ],
+        ifr_addr: libc::sockaddr_in,
+        _pad: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct IfReqMtu {
+        ifr_name: [u8; libc::IFNAMSIZ],
+        ifr_mtu: libc::c_int,
+        _pad: [u8; 20],
+    }
+
+    #[repr(C)]
+    struct IfReqFlags {
+        ifr_name: [u8; libc::IFNAMSIZ],
+        ifr_flags: libc::c_short,
+        _pad: [u8; 22],
+    }
+
+    let make_name = || {
+        let mut buf = [0u8; libc::IFNAMSIZ];
+        let b = if_name.as_bytes();
+        let n = b.len().min(libc::IFNAMSIZ - 1);
+        buf[..n].copy_from_slice(&b[..n]);
+        buf
+    };
+
+    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if sock < 0 {
+        return Err(anyhow!("ioctl control socket failed"));
+    }
+
+    let make_sin = |addr: Ipv4Addr| -> libc::sockaddr_in {
+        let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        sin.sin_family = libc::AF_INET as libc::sa_family_t;
+        sin.sin_addr = libc::in_addr {
+            s_addr: u32::from_ne_bytes(addr.octets()),
+        };
+        sin
+    };
+
+    let mut req_addr = IfReqAddr {
+        ifr_name: make_name(),
+        ifr_addr: make_sin(ip),
+        _pad: [0u8; 8],
+    };
+    if unsafe { libc::ioctl(sock, SIOCSIFADDR as _, &mut req_addr) } < 0 {
+        unsafe { libc::close(sock) };
+        return Err(anyhow!("SIOCSIFADDR failed: {}", std::io::Error::last_os_error()));
+    }
+
+    let mut req_mask = IfReqAddr {
+        ifr_name: make_name(),
+        ifr_addr: make_sin(Ipv4Addr::new(255, 255, 255, 0)),
+        _pad: [0u8; 8],
+    };
+    if unsafe { libc::ioctl(sock, SIOCSIFNETMASK as _, &mut req_mask) } < 0 {
+        unsafe { libc::close(sock) };
+        return Err(anyhow!("SIOCSIFNETMASK failed: {}", std::io::Error::last_os_error()));
+    }
+
+    let mut req_mtu = IfReqMtu {
+        ifr_name: make_name(),
+        ifr_mtu: mtu as libc::c_int,
+        _pad: [0u8; 20],
+    };
+    let _ = unsafe { libc::ioctl(sock, SIOCSIFMTU as _, &mut req_mtu) };
+
+    let mut req_flags = IfReqFlags {
+        ifr_name: make_name(),
+        ifr_flags: 0,
+        _pad: [0u8; 22],
+    };
+    let _ = unsafe { libc::ioctl(sock, SIOCGIFFLAGS as _, &mut req_flags) };
+    req_flags.ifr_flags |= IFF_UP | IFF_RUNNING;
+    if unsafe { libc::ioctl(sock, SIOCSIFFLAGS as _, &mut req_flags) } < 0 {
+        unsafe { libc::close(sock) };
+        return Err(anyhow!("SIOCSIFFLAGS failed: {}", std::io::Error::last_os_error()));
+    }
+
+    unsafe { libc::close(sock) };
+    Ok(())
 }
 
 // ============================================================================

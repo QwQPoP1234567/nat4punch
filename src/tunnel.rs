@@ -614,9 +614,39 @@ pub async fn connect_signal_ws(
         if password.is_empty() { "<empty>" } else { "***" }
     );
 
-    let (ws_stream, _resp) = tokio_tungstenite::connect_async(&full_url)
-        .await
-        .map_err(|e| anyhow!("WebSocket connect failed ({}): {}", full_url, e))?;
+    let connect_res = tokio::time::timeout(
+        Duration::from_secs(6),
+        tokio_tungstenite::connect_async(&full_url),
+    )
+    .await;
+
+    let (ws_stream, _resp) = match connect_res {
+        Ok(Ok(pair)) => pair,
+        first_err => {
+            let err_desc = match first_err {
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "connect timeout (6s)".to_string(),
+                Ok(Ok(_)) => unreachable!(),
+            };
+            // If accelerated `-q` domain is unreachable in this region, automatically fall back to origin domain!
+            if full_url.contains("p2p2-q.8615768.xyz") {
+                let fallback_url = full_url.replace("p2p2-q.8615768.xyz", "p2p2.8615768.xyz");
+                warn!(
+                    "加速域名 p2p2-q.8615768.xyz 连接失败 ({})，自动回退直连源域名 p2p2.8615768.xyz...",
+                    err_desc
+                );
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    tokio_tungstenite::connect_async(&fallback_url),
+                )
+                .await
+                .map_err(|_| anyhow!("Fallback WebSocket connect timeout ({})", fallback_url))?
+                .map_err(|e| anyhow!("Fallback WebSocket connect failed ({}): {}", fallback_url, e))?
+            } else {
+                return Err(anyhow!("WebSocket connect failed ({}): {}", full_url, err_desc));
+            }
+        }
+    };
 
     let (mut ws_write, mut ws_read) = ws_stream.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
