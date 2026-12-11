@@ -1006,11 +1006,12 @@
       btn.textContent = '下载更新中...';
       sub.textContent = '正在从 GitHub 下载 ' + latestUpdateInfo.latest_version + '，请稍候（约 10–60 秒）...';
       try {
-        const res = await api('/api/update/apply', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ download_url: latestUpdateInfo.download_url })
+        const res = await api('/api/update/apply', 'POST', {
+          download_url: latestUpdateInfo.download_url,
         });
+        if (!res.ok) {
+          throw new Error(res.error || '服务端下载或应用更新失败');
+        }
         sub.textContent = res.message || '更新准备就绪';
         if (res.action_mode === 'android_install') {
           if (window.AndroidUpdater && typeof window.AndroidUpdater.installApk === 'function') {

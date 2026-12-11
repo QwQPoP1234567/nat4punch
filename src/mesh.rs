@@ -376,6 +376,8 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
         Arc::new(Mutex::new(HashMap::new()));
     // Serialize heavy NAT4 punch/STUN bursts (1 peer at a time) so multi-peer rooms never exhaust CGNAT conntrack
     let punch_sem = Arc::new(Semaphore::new(1));
+    // Tracks whether a heavy punch is currently active so active direct tunnels get 1.5s escort keepalive
+    let active_punching = Arc::new(AtomicBool::new(false));
 
     // Live hot-reloadable runtime config atomics (updated immediately by Web UI or Worker room_config)
     let local_no_fwd = Arc::new(AtomicBool::new(opts.no_p2p_forward));
@@ -420,6 +422,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                     room_no_fwd_all.clone(),
                     max_hops_atomic.clone(),
                     punch_sem.clone(),
+                    active_punching.clone(),
                     opts.app_state.clone(),
                 )
                 .await;
@@ -674,6 +677,43 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
         }
     });
 
+    // Task D: High-frequency 1.5s Escort Keepalive for already-established Direct tunnels
+    // whenever another peer is actively punching (pins active NAT mappings at the top of CGNAT/router LRU table!)
+    let peers_escort = peers.clone();
+    let cipher_escort = cipher.clone();
+    let active_punching_escort = active_punching.clone();
+    let escort_handle = tokio::spawn(async move {
+        let mut tick = interval(Duration::from_millis(1500));
+        loop {
+            tick.tick().await;
+            if !active_punching_escort.load(AtomicOrdering::Relaxed) {
+                continue;
+            }
+            let ts_bytes = now_us().to_be_bytes();
+            let targets: Vec<(Arc<UdpSocket>, SocketAddr, u64)> = {
+                let guard = peers_escort.read().await;
+                guard
+                    .values()
+                    .filter_map(|st| {
+                        if let PeerRoute::DirectUdp {
+                            socket, peer_addr, ..
+                        } = &st.route
+                        {
+                            Some((socket.clone(), *peer_addr, st.session_id))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            for (sock, addr, sid) in targets {
+                // Send lightweight E2EE Pong as a zero-stat NAT LRU refresh packet
+                let keep = encode_encrypted_frame(&cipher_escort, FrameType::Pong, sid, &ts_bytes);
+                let _ = sock.send_to(&keep, addr).await;
+            }
+        }
+    });
+
     // Main Signaling Loop (with graceful stop signal + live forwards broadcast)
     let mut stop_rx = opts.stop_rx;
     let mut stopped_by_user = false;
@@ -786,6 +826,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                             room_no_fwd_all.clone(),
                             max_hops_atomic.clone(),
                             punch_sem.clone(),
+                            active_punching.clone(),
                             opts.app_state.clone(),
                         )
                         .await;
@@ -886,6 +927,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                                 room_no_fwd_all.clone(),
                                 max_hops_atomic.clone(),
                                 punch_sem.clone(),
+                                active_punching.clone(),
                                 opts.app_state.clone(),
                             )
                             .await;
@@ -1069,6 +1111,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
     tun_out_handle.abort();
     relay_in_handle.abort();
     status_handle.abort();
+    escort_handle.abort();
     {
         let mut tasks = peer_tasks.lock().await;
         for (_, h) in tasks.drain() {
@@ -1373,6 +1416,20 @@ async fn handle_control_cmd(
     }
 }
 
+/// RAII guard that keeps `active_punching = true` only while a heavy punch is running.
+struct ActivePunchGuard(Arc<AtomicBool>);
+impl ActivePunchGuard {
+    fn enter(flag: &Arc<AtomicBool>) -> Self {
+        flag.store(true, AtomicOrdering::Relaxed);
+        Self(flag.clone())
+    }
+}
+impl Drop for ActivePunchGuard {
+    fn drop(&mut self) {
+        self.0.store(false, AtomicOrdering::Relaxed);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn register_and_punch_peer(
     my_peer_id: String,
@@ -1394,6 +1451,7 @@ async fn register_and_punch_peer(
     room_no_fwd_all: Arc<AtomicBool>,
     max_hops_atomic: Arc<AtomicU8>,
     punch_sem: Arc<Semaphore>,
+    active_punching: Arc<AtomicBool>,
     app_state: Arc<AppState>,
 ) {
     if id_to_ip.read().await.contains_key(&remote_peer_id) {
@@ -1679,6 +1737,34 @@ async fn register_and_punch_peer(
                 tokio::time::sleep(Duration::from_millis(sync_delay_ms as u64)).await;
             }
 
+            // Active-link protection: if we already have established Direct tunnels,
+            // softly cap new punch burst intensity & activate 1.5s escort keepalive so active links stay rock-solid!
+            let active_direct_count = peers
+                .read()
+                .await
+                .values()
+                .filter(|st| matches!(st.route, PeerRoute::DirectUdp { .. }))
+                .count();
+            let mut effective_punch_cfg = punch_cfg.clone();
+            if active_direct_count > 0 {
+                let capped_socks = effective_punch_cfg.birthday_sockets.min(256);
+                let capped_fanout = effective_punch_cfg.fanout_per_socket.min(16);
+                let capped_waves = effective_punch_cfg.birthday_waves.min(4);
+                if capped_socks != effective_punch_cfg.birthday_sockets
+                    || capped_fanout != effective_punch_cfg.fanout_per_socket
+                    || capped_waves != effective_punch_cfg.birthday_waves
+                {
+                    info!(
+                        "[Mesh {}] 检测到本机已有 {} 条活跃直连隧道，启用活跃链路保护限流 (sockets={}, fanout={}, waves={}) 并开启 1.5s 高频护航保活",
+                        remote_vip, active_direct_count, capped_socks, capped_fanout, capped_waves
+                    );
+                    effective_punch_cfg.birthday_sockets = capped_socks;
+                    effective_punch_cfg.fanout_per_socket = capped_fanout;
+                    effective_punch_cfg.birthday_waves = capped_waves;
+                }
+            }
+
+            let _escort_guard = ActivePunchGuard::enter(&active_punching);
             let punch_res = punch_hole(
                 session_id,
                 is_initiator,
@@ -1686,9 +1772,10 @@ async fn register_and_punch_peer(
                 sock_v6,
                 &local_profile,
                 &remote_profile,
-                &punch_cfg,
+                &effective_punch_cfg,
             )
             .await;
+            drop(_escort_guard);
             // Release global punch semaphore immediately after punch completes so other peers can punch!
             drop(_punch_permit);
 
@@ -1699,7 +1786,7 @@ async fn register_and_punch_peer(
                         remote_vip, success.peer_addr, success.strategy
                     );
                     let direct_sock = success.socket.clone();
-                    let direct_addr = success.peer_addr;
+                    let mut direct_addr = success.peer_addr;
 
                     {
                         let mut guard = peers.write().await;
@@ -1751,10 +1838,39 @@ async fn register_and_punch_peer(
                         match timeout(Duration::from_secs(5), direct_sock.recv_from(&mut buf)).await
                         {
                             Err(_) => continue,
-                            Ok(Ok((n, _from))) => match decode_encrypted_frame(&cipher, &buf[..n]) {
+                            Ok(Ok((n, from))) => match decode_encrypted_frame(&cipher, &buf[..n]) {
                                 DecodeE2eeResult::Ok(ft, sid, payload) => {
                                     if sid != session_id {
                                         continue;
+                                    }
+                                    // WireGuard-style authenticated NAT Roaming:
+                                    // If a valid ChaCha20-Poly1305 authenticated packet arrives from a new peer IP:Port,
+                                    // seamlessly follow the drifted endpoint without dropping the tunnel!
+                                    if from != direct_addr {
+                                        info!(
+                                            "[Mesh {}] 检测到对端 NAT 端口漂移 (已通过 ChaCha20-Poly1305 验签): {} -> {}，已自动无感跟随",
+                                            remote_vip, direct_addr, from
+                                        );
+                                        direct_addr = from;
+                                        if let Some(st) = peers.write().await.get_mut(&remote_vip) {
+                                            if let PeerRoute::DirectUdp {
+                                                peer_addr,
+                                                last_seen,
+                                                ..
+                                            } = &mut st.route
+                                            {
+                                                *peer_addr = from;
+                                                *last_seen = Instant::now();
+                                            }
+                                        }
+                                        sync_peers_to_app_state(
+                                            my_virtual_ip,
+                                            &peers,
+                                            &neighbor_map,
+                                            max_hops_atomic.load(AtomicOrdering::Relaxed),
+                                            &app_state,
+                                        )
+                                        .await;
                                     }
                                     match ft {
                                         FrameType::IpPacket => {

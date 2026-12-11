@@ -11,8 +11,8 @@ android {
         applicationId = "xyz.nat4punch.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 11
-        versionName = "0.1.10"
+        versionCode = 12
+        versionName = "0.1.11"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
