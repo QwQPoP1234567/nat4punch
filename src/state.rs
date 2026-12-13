@@ -48,8 +48,16 @@ pub struct SavedConfig {
     pub enable_relay: bool,
     #[serde(default)]
     pub no_p2p_forward: bool,
+    #[serde(default = "default_true_bool")]
+    pub telemetry_enabled: bool,
+    #[serde(default)]
+    pub telemetry_notice_ack: bool,
     #[serde(default)]
     pub forwards: Vec<SavedForward>,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 fn default_preset_str() -> String {
@@ -74,6 +82,8 @@ impl SavedConfig {
             disable_upnp: false,
             enable_relay: false,
             no_p2p_forward: false,
+            telemetry_enabled: true,
+            telemetry_notice_ack: false,
             forwards: vec![],
         }
     }
@@ -474,6 +484,17 @@ impl AppState {
             disable_upnp,
             no_p2p_forward,
         });
+    }
+
+    pub async fn set_telemetry_config(&self, enabled: bool, ack: bool) {
+        let mut cfg = self.saved_config.write().await;
+        cfg.telemetry_enabled = enabled;
+        cfg.telemetry_notice_ack = ack;
+        persist_saved_config(&cfg);
+    }
+
+    pub async fn telemetry_enabled(&self) -> bool {
+        self.saved_config.read().await.telemetry_enabled
     }
 
     pub fn push_room_config(&self, no_p2p_forward_all: bool, max_mesh_hops: u8, preset: String) {

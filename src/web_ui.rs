@@ -319,6 +319,36 @@ async fn handle_http(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                 .await;
             write_json_ok(&mut stream, "配置已立即生效并保存（无需断开重连）").await?;
         }
+        ("POST", "/api/telemetry-config") => {
+            #[derive(Deserialize)]
+            struct TelemetryCfgReq {
+                telemetry_enabled: bool,
+                #[serde(default = "default_true_flag")]
+                telemetry_notice_ack: bool,
+            }
+            fn default_true_flag() -> bool {
+                true
+            }
+            let req: TelemetryCfgReq = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_json_err(&mut stream, 400, &format!("参数错误: {}", e)).await?;
+                    return Ok(());
+                }
+            };
+            state
+                .set_telemetry_config(req.telemetry_enabled, req.telemetry_notice_ack)
+                .await;
+            write_json_ok(
+                &mut stream,
+                if req.telemetry_enabled {
+                    "已开启匿名打洞统计上报（仅含 NAT 类型/策略/耗时，不含 IP 与密码）"
+                } else {
+                    "已关闭匿名打洞统计上报"
+                },
+            )
+            .await?;
+        }
         ("POST", "/api/vpn/no-forward") => {
             #[derive(Deserialize)]
             struct NoFwdReq {

@@ -159,6 +159,68 @@ fn is_no_p2p_forward(local: &AtomicBool, room_all: &AtomicBool) -> bool {
     local.load(AtomicOrdering::Relaxed) || room_all.load(AtomicOrdering::Relaxed)
 }
 
+fn short_nat_label(nt: &crate::protocol::NatType) -> String {
+    use crate::protocol::NatType;
+    match nt {
+        NatType::Cone => "Cone".to_string(),
+        NatType::SymmetricEasyInc { .. } => "SymmetricInc".to_string(),
+        NatType::SymmetricEasyDec { .. } => "SymmetricDec".to_string(),
+        NatType::SymmetricPortBlock { .. } => "SymmetricPBA".to_string(),
+        NatType::SymmetricRandom => "SymmetricRandom".to_string(),
+        NatType::Unknown => "Unknown".to_string(),
+    }
+}
+
+async fn report_punch_telemetry(
+    signal_ws_url: &str,
+    success: bool,
+    local_nat: &str,
+    remote_nat: &str,
+    platform: &str,
+    remote_platform: &str,
+    strategy: &str,
+    duration_ms: u64,
+) {
+    let base = signal_ws_url
+        .trim()
+        .replacen("wss://", "https://", 1)
+        .replacen("ws://", "http://", 1);
+    let endpoint = match base.find("/ws") {
+        Some(idx) => format!("{}/api/telemetry", &base[..idx]),
+        None => format!("{}/api/telemetry", base.trim_end_matches('/')),
+    };
+    let mut urls = vec![endpoint.clone()];
+    if endpoint.contains("p2p2-q.8615768.xyz") {
+        urls.push(endpoint.replace("p2p2-q.8615768.xyz", "p2p2.8615768.xyz"));
+    }
+
+    let payload = serde_json::json!({
+        "success": success,
+        "local_nat": local_nat,
+        "remote_nat": remote_nat,
+        "platform": platform,
+        "remote_platform": remote_platform,
+        "strategy": strategy,
+        "duration_ms": duration_ms,
+        "version": format!("v{}", env!("CARGO_PKG_VERSION")),
+    });
+
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .build()
+    else {
+        return;
+    };
+
+    for u in urls {
+        if let Ok(resp) = client.post(&u).json(&payload).send().await {
+            if resp.status().is_success() {
+                return;
+            }
+        }
+    }
+}
+
 fn nat_profile_tier(p: &NatProfile) -> (u8, bool) {
     let has_v6 = p.public_ipv6.is_some();
     let tier = match p.nat_type {
@@ -2713,6 +2775,7 @@ async fn register_and_punch_peer(
             }
 
             let _escort_guard = ActivePunchGuard::enter(&active_punching);
+            let punch_started_at = Instant::now();
             let punch_res = punch_hole(
                 session_id,
                 is_initiator,
@@ -2723,6 +2786,7 @@ async fn register_and_punch_peer(
                 &effective_punch_cfg,
             )
             .await;
+            let punch_duration_ms = punch_started_at.elapsed().as_millis() as u64;
             drop(_escort_guard);
             // Release global punch semaphore & notify Worker scheduler immediately so next priority pair starts!
             drop(_punch_permit);
@@ -2732,6 +2796,40 @@ async fn register_and_punch_peer(
                 from: Some(my_peer_id.clone()),
             }) {
                 let _ = ws_tx.send(Message::Text(json));
+            }
+
+            // Anonymous punch telemetry (initiator-side only to avoid double-counting; zero IPs/rooms/passwords)
+            if is_initiator && app_state.telemetry_enabled().await {
+                let signal_url = app_state.saved_config.read().await.signal.clone();
+                let local_nat = short_nat_label(&local_profile.nat_type);
+                let remote_nat = short_nat_label(&remote_profile.nat_type);
+                let local_plat = if local_profile.platform.is_empty() {
+                    crate::transport::current_platform().to_string()
+                } else {
+                    local_profile.platform.clone()
+                };
+                let remote_plat = if remote_profile.platform.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    remote_profile.platform.clone()
+                };
+                let (ok_flag, strat_label) = match &punch_res {
+                    Ok(s) => (true, s.strategy.clone()),
+                    Err(_) => (false, "Failed".to_string()),
+                };
+                tokio::spawn(async move {
+                    report_punch_telemetry(
+                        &signal_url,
+                        ok_flag,
+                        &local_nat,
+                        &remote_nat,
+                        &local_plat,
+                        &remote_plat,
+                        &strat_label,
+                        punch_duration_ms,
+                    )
+                    .await;
+                });
             }
 
             match punch_res {

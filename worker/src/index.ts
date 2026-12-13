@@ -1,6 +1,42 @@
+import { OFFICIAL_SITE_HTML } from "./site";
+
 export interface Env {
   ROOMS: DurableObjectNamespace;
 }
+
+interface CounterBucket {
+  attempts: number;
+  success: number;
+  total_ms: number;
+}
+
+interface TelemetryRecentItem {
+  ts: number;
+  success: boolean;
+  nat_pair: string;
+  platform_pair: string;
+  strategy: string;
+  duration_ms: number;
+  version: string;
+}
+
+interface GlobalTelemetryStats {
+  total_attempts: number;
+  total_success: number;
+  total_success_ms: number;
+  by_strategy: Record<string, CounterBucket>;
+  by_nat_pair: Record<string, CounterBucket>;
+  by_platform: Record<string, CounterBucket>;
+  by_version: Record<string, CounterBucket>;
+  daily: Record<string, CounterBucket>;
+  recent: TelemetryRecentItem[];
+}
+
+const CORS_HEADERS: Record<string, string> = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, OPTIONS",
+  "access-control-allow-headers": "content-type",
+};
 
 interface PeerAttachment {
   peerId: string;
@@ -66,17 +102,36 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
-    if (url.pathname === "/health" || url.pathname === "/") {
+    if (request.method === "OPTIONS" && url.pathname.startsWith("/api/")) {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    if (url.pathname === "/") {
+      return new Response(OFFICIAL_SITE_HTML, {
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "public, max-age=60",
+        },
+      });
+    }
+
+    if (url.pathname === "/api/stats" || url.pathname === "/api/telemetry") {
+      const id = env.ROOMS.idFromName("__global_telemetry_v1__");
+      const stub = env.ROOMS.get(id);
+      return stub.fetch(request);
+    }
+
+    if (url.pathname === "/health") {
       return new Response(
         JSON.stringify({
           service: "nat4punch-signal",
-          version: "0.2.0-mesh",
+          version: "0.3.0-mesh-telemetry",
           status: "ok",
           max_peers_per_room: MAX_PEERS_PER_ROOM,
           subnet: "10.66.0.0/24",
           usage: "Connect via WebSocket: wss://<host>/ws?room=<room_id>",
         }),
-        { headers: { "content-type": "application/json" } }
+        { headers: { "content-type": "application/json", ...CORS_HEADERS } }
       );
     }
 
@@ -458,8 +513,124 @@ export class PunchRoom implements DurableObject {
     return finalIp;
   }
 
+  private emptyTelemetry(): GlobalTelemetryStats {
+    return {
+      total_attempts: 0,
+      total_success: 0,
+      total_success_ms: 0,
+      by_strategy: {},
+      by_nat_pair: {},
+      by_platform: {},
+      by_version: {},
+      daily: {},
+      recent: [],
+    };
+  }
+
+  private bumpBucket(
+    map: Record<string, CounterBucket>,
+    key: string,
+    success: boolean,
+    durationMs: number
+  ): void {
+    const clean = key.slice(0, 64) || "unknown";
+    if (!map[clean]) {
+      map[clean] = { attempts: 0, success: 0, total_ms: 0 };
+    }
+    map[clean].attempts += 1;
+    if (success) {
+      map[clean].success += 1;
+      map[clean].total_ms += durationMs;
+    }
+  }
+
+  private async handleTelemetryRequest(request: Request, url: URL): Promise<Response> {
+    if (url.pathname === "/api/stats" && request.method === "GET") {
+      const stats =
+        (await this.state.storage.get<GlobalTelemetryStats>("telemetry_stats_v1")) ??
+        this.emptyTelemetry();
+      return new Response(JSON.stringify(stats), {
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          ...CORS_HEADERS,
+        },
+      });
+    }
+
+    if (url.pathname === "/api/telemetry" && request.method === "POST") {
+      let body: Record<string, unknown>;
+      try {
+        body = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return new Response(JSON.stringify({ ok: false, error: "invalid json" }), {
+          status: 400,
+          headers: { "content-type": "application/json", ...CORS_HEADERS },
+        });
+      }
+
+      const success = Boolean(body.success);
+      const localNat = String(body.local_nat ?? "Unknown").slice(0, 32);
+      const remoteNat = String(body.remote_nat ?? "Unknown").slice(0, 32);
+      const natPair =
+        localNat <= remoteNat ? `${localNat} ↔ ${remoteNat}` : `${remoteNat} ↔ ${localNat}`;
+      const localPlatform = String(body.platform ?? "unknown").slice(0, 20);
+      const remotePlatform = String(body.remote_platform ?? "unknown").slice(0, 20);
+      const platformPair = `${localPlatform} ↔ ${remotePlatform}`;
+      const strategy = String(body.strategy ?? (success ? "Direct" : "Failed")).slice(0, 64);
+      const version = String(body.version ?? "unknown").slice(0, 24);
+      const durationMs = Math.max(0, Math.min(300_000, Number(body.duration_ms ?? 0) || 0));
+
+      const stats =
+        (await this.state.storage.get<GlobalTelemetryStats>("telemetry_stats_v1")) ??
+        this.emptyTelemetry();
+
+      stats.total_attempts += 1;
+      if (success) {
+        stats.total_success += 1;
+        stats.total_success_ms += durationMs;
+        this.bumpBucket(stats.by_strategy, strategy, true, durationMs);
+      }
+      this.bumpBucket(stats.by_nat_pair, natPair, success, durationMs);
+      this.bumpBucket(stats.by_platform, localPlatform, success, durationMs);
+      this.bumpBucket(stats.by_version, version, success, durationMs);
+
+      const dayKey = new Date().toISOString().slice(0, 10);
+      this.bumpBucket(stats.daily, dayKey, success, durationMs);
+      const dayKeys = Object.keys(stats.daily).sort();
+      if (dayKeys.length > 60) {
+        for (const oldKey of dayKeys.slice(0, dayKeys.length - 60)) {
+          delete stats.daily[oldKey];
+        }
+      }
+
+      stats.recent.unshift({
+        ts: Date.now(),
+        success,
+        nat_pair: natPair,
+        platform_pair: platformPair,
+        strategy,
+        duration_ms: durationMs,
+        version,
+      });
+      if (stats.recent.length > 30) {
+        stats.recent.length = 30;
+      }
+
+      await this.state.storage.put("telemetry_stats_v1", stats);
+      return new Response(JSON.stringify({ ok: true }), {
+        headers: { "content-type": "application/json", ...CORS_HEADERS },
+      });
+    }
+
+    return new Response("Method Not Allowed", { status: 405, headers: CORS_HEADERS });
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/api/stats" || url.pathname === "/api/telemetry") {
+      return this.handleTelemetryRequest(request, url);
+    }
     const peerId = url.searchParams.get("peer") || crypto.randomUUID().slice(0, 8);
     const requestedIp = url.searchParams.get("ip");
 

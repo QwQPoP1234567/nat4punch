@@ -683,6 +683,17 @@
       </div>
     </section>
 
+    <div id="telemetry-banner" style="display:none;margin:0 0 14px;padding:12px 16px;border-radius:12px;border:1px solid var(--border);background:var(--card);font-size:12.5px;line-height:1.5;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;">
+      <div style="flex:1;min-width:240px;">
+        <strong>📊 匿名打洞统计提示：</strong>为了持续优化 NAT4 穿透算法并在官网展示历史成功率，程序默认仅匿名上报 <code>NAT类型 / 平台 / 版本 / 命中策略 / 耗时</code>，<strong>绝不收集任何 IP、房间号或密码</strong>。你可随时在此关闭。
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <a href="https://p2p2.8615768.xyz/" target="_blank" style="padding:6px 10px;border-radius:8px;border:1px solid var(--border);color:var(--primary);text-decoration:none;font-weight:600;">查看官网成功率</a>
+        <button onclick="saveTelemetryConfig(true, true)" style="padding:6px 12px;">我知道了</button>
+        <button onclick="saveTelemetryConfig(false, true)" style="padding:6px 12px;color:var(--danger);">关闭上报</button>
+      </div>
+    </div>
+
     <section class="card" data-tab="connect">
       <h2>
         <span>房间与加密组网配置</span>
@@ -728,6 +739,7 @@
         <label><input id="cfg-upnp" type="checkbox" checked onchange="applyLiveConfig()"> 启用 UPnP / NAT-PMP 自动映射</label>
         <label><input id="cfg-relay" type="checkbox"> 启用 Worker 中继兜底 (默认关闭，仅直连)</label>
         <label><input id="cfg-no-p2p-fwd" type="checkbox" onchange="applyLiveConfig()"> 不允许从我这里进行 P2P 转发 (立即生效，不替他人接力)</label>
+        <label><input id="cfg-telemetry" type="checkbox" checked onchange="saveTelemetryConfig(this.checked, true)"> 允许匿名上报打洞成功率 (仅含 NAT 类型/策略/耗时，不含 IP 与密码 · <a href="https://p2p2.8615768.xyz/" target="_blank">官网大盘</a>)</label>
       </div>
       <div class="actions">
         <button id="btn-start" class="primary" onclick="startVpn()">启动虚拟局域网 (Mesh VPN)</button>
@@ -986,8 +998,29 @@
           document.getElementById('cfg-upnp').checked = !cfg.disable_upnp;
           document.getElementById('cfg-relay').checked = !!cfg.enable_relay;
           document.getElementById('cfg-no-p2p-fwd').checked = !!cfg.no_p2p_forward;
+          const telOn = cfg.telemetry_enabled !== false;
+          const telEl = document.getElementById('cfg-telemetry');
+          if (telEl) telEl.checked = telOn;
+          const banner = document.getElementById('telemetry-banner');
+          if (banner) banner.style.display = cfg.telemetry_notice_ack ? 'none' : 'flex';
         }
       } catch (_) {}
+    }
+
+    async function saveTelemetryConfig(enabled, ack) {
+      const telEl = document.getElementById('cfg-telemetry');
+      if (telEl) telEl.checked = !!enabled;
+      const banner = document.getElementById('telemetry-banner');
+      if (banner && ack) banner.style.display = 'none';
+      try {
+        const res = await api('/api/telemetry-config', 'POST', {
+          telemetry_enabled: !!enabled,
+          telemetry_notice_ack: !!ack,
+        });
+        toast(res.ok ? res.message : ('保存失败: ' + res.error));
+      } catch (e) {
+        toast('保存失败: ' + e);
+      }
     }
 
     function fillForwardTarget(vip) {

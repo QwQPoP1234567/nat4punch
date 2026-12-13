@@ -372,6 +372,8 @@ async fn main() -> Result<()> {
                 println!("\n============================================================");
                 println!("   nat4punch v{} — 一体化 Mesh 虚拟局域网 (ChaCha20-Poly1305 E2EE)", env!("CARGO_PKG_VERSION"));
                 println!("   控制台地址: {}", url);
+                println!("   官网成功率大盘: https://p2p2.8615768.xyz/");
+                println!("   匿名统计提示: 默认上报匿名打洞结果(仅含NAT类型/策略/耗时/版本，不含IP与密码)，可在控制台随时关闭");
                 println!("   提示: 保持本窗口运行，所有组网、5s Ping、端口转发均在网页操作");
                 println!("   (按 Ctrl-C 或关闭窗口即可安全退出；命令行向导请运行 nat4punch menu)");
                 println!("============================================================\n");
