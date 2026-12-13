@@ -22,7 +22,7 @@ use tracing::{debug, info, warn};
 /// Transport backend for an established tunnel.
 pub enum TunnelTransport {
     DirectUdp {
-        socket: Arc<UdpSocket>,
+        socket: crate::transport::DirectTransport,
         peer_addr: SocketAddr,
         strategy: String,
     },

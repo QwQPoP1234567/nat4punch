@@ -32,15 +32,75 @@ pub async fn try_map_udp_port(local_ip: Ipv4Addr, local_port: u16) -> Result<Soc
     Err(anyhow!("Neither UPnP IGD, PCP (RFC 6887), nor NAT-PMP succeeded"))
 }
 
-/// RFC 6887 PCP (Port Control Protocol) MAP request on UDP port 5351 against likely gateways (.1/.254).
-/// Many modern routers and ISP CPE gateways disable UPnP but support PCP v2.
+/// Discover system default IPv4 gateway(s) plus common upstream CPE/CGNAT PCP gateways.
+fn discover_pcp_gateways(local_ip: Ipv4Addr) -> Vec<Ipv4Addr> {
+    let mut gws: Vec<Ipv4Addr> = Vec::new();
+    let mut push_uniq = |ip: Ipv4Addr| {
+        if !ip.is_unspecified() && !ip.is_loopback() && !gws.contains(&ip) {
+            gws.push(ip);
+        }
+    };
+
+    // 1. OS real default gateway
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if let Ok(content) = std::fs::read_to_string("/proc/net/route") {
+            for line in content.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 4 && cols[1] == "00000000" {
+                    if let Ok(gw_hex) = u32::from_str_radix(cols[2], 16) {
+                        let b = gw_hex.to_le_bytes();
+                        push_uniq(Ipv4Addr::new(b[0], b[1], b[2], b[3]));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Ok(out) = std::process::Command::new("route")
+            .args(["PRINT", "0.0.0.0"])
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 4 && cols[0] == "0.0.0.0" && cols[1] == "0.0.0.0" {
+                    if let Ok(ip) = cols[2].parse::<Ipv4Addr>() {
+                        push_uniq(ip);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Local subnet .1 / .254 fallbacks
+    let oct = local_ip.octets();
+    push_uniq(Ipv4Addr::new(oct[0], oct[1], oct[2], 1));
+    push_uniq(Ipv4Addr::new(oct[0], oct[1], oct[2], 254));
+
+    // 3. Upstream ISP optical modem / RFC 6598 CGNAT edge gateways (multi-layer PCP RFC 6887)
+    for upstream in [
+        Ipv4Addr::new(100, 64, 0, 1),
+        Ipv4Addr::new(192, 168, 1, 1),
+        Ipv4Addr::new(192, 168, 0, 1),
+        Ipv4Addr::new(10, 0, 0, 1),
+    ] {
+        push_uniq(upstream);
+    }
+
+    gws
+}
+
+/// RFC 6887 PCP (Port Control Protocol) MAP request on UDP port 5351 against real default gateway
+/// and upstream ISP/CGNAT gateways (supports penetrating multi-layer NAT / CGNAT).
 async fn try_pcp_map(local_ip: Ipv4Addr, local_port: u16) -> Result<SocketAddr> {
     use rand::RngCore;
     let oct = local_ip.octets();
-    let gateways = [
-        Ipv4Addr::new(oct[0], oct[1], oct[2], 1),
-        Ipv4Addr::new(oct[0], oct[1], oct[2], 254),
-    ];
+    let gateways = discover_pcp_gateways(local_ip);
 
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
     let mut nonce = [0u8; 12];
@@ -64,31 +124,43 @@ async fn try_pcp_map(local_ip: Ipv4Addr, local_port: u16) -> Result<SocketAddr> 
     req[54] = 0xff;
     req[55] = 0xff;
 
-    let mut buf = [0u8; 128];
-    for gw in gateways {
+    // Blast PCP v2 MAP requests to all candidate gateways concurrently
+    for &gw in &gateways {
         let gw_addr = SocketAddr::new(IpAddr::V4(gw), 5351);
         let _ = sock.send_to(&req, gw_addr).await;
-        if let Ok(Ok((n, _))) = timeout(Duration::from_millis(500), sock.recv_from(&mut buf)).await {
-            // Valid PCP MAP response: >= 60 bytes, version=2, opcode=0x81 (R=1|MAP), result_code=0
-            if n >= 60 && buf[0] == 2 && buf[1] == 0x81 && buf[3] == 0 && buf[24..36] == nonce {
-                let assigned_port = u16::from_be_bytes([buf[42], buf[43]]);
-                let is_v4_mapped = buf[44..54].iter().all(|&b| b == 0)
-                    && buf[54] == 0xff
-                    && buf[55] == 0xff;
-                if assigned_port > 0 && is_v4_mapped {
-                    let ext_ip = Ipv4Addr::new(buf[56], buf[57], buf[58], buf[59]);
-                    if !ext_ip.is_private()
-                        && !ext_ip.is_loopback()
-                        && !(ext_ip.octets()[0] == 100 && (ext_ip.octets()[1] & 0xC0) == 64)
-                    {
-                        debug!(
-                            "PCP (RFC 6887) mapped {}:{} via gateway {}",
-                            ext_ip, assigned_port, gw
-                        );
-                        return Ok(SocketAddr::new(IpAddr::V4(ext_ip), assigned_port));
+    }
+
+    let mut buf = [0u8; 128];
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match timeout(rem, sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, from))) => {
+                // Valid PCP MAP response: >= 60 bytes, version=2, opcode=0x81 (R=1|MAP), result_code=0
+                if n >= 60 && buf[0] == 2 && buf[1] == 0x81 && buf[3] == 0 && buf[24..36] == nonce {
+                    let assigned_port = u16::from_be_bytes([buf[42], buf[43]]);
+                    let is_v4_mapped = buf[44..54].iter().all(|&b| b == 0)
+                        && buf[54] == 0xff
+                        && buf[55] == 0xff;
+                    if assigned_port > 0 && is_v4_mapped {
+                        let ext_ip = Ipv4Addr::new(buf[56], buf[57], buf[58], buf[59]);
+                        if !ext_ip.is_private()
+                            && !ext_ip.is_loopback()
+                            && !(ext_ip.octets()[0] == 100 && (ext_ip.octets()[1] & 0xC0) == 64)
+                        {
+                            debug!(
+                                "PCP (RFC 6887) mapped {}:{} via gateway {}",
+                                ext_ip, assigned_port, from
+                            );
+                            return Ok(SocketAddr::new(IpAddr::V4(ext_ip), assigned_port));
+                        }
                     }
                 }
             }
+            _ => break,
         }
     }
 

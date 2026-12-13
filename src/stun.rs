@@ -465,7 +465,7 @@ pub async fn build_nat_profile(
     let primary_local_ip = local_ips.first().copied();
 
     // Run IPv4 STUN, IPv6 STUN, and UPnP/PCP/NAT-PMP concurrently (cuts probe latency from ~7s to ~2s!)
-    let ((nat_type, samples), public_ipv6, upnp_addr) = tokio::join!(
+    let (v4_res, public_ipv6, upnp_addr, tcp_probe) = tokio::join!(
         probe_ipv4_nat(socket_v4, stun_servers, 12),
         async {
             match socket_v6 {
@@ -487,8 +487,14 @@ pub async fn build_nat_profile(
                 }
             }
             None
-        }
+        },
+        probe_tcp_public_port(stun_servers),
     );
+    let (nat_type, samples) = v4_res;
+    let (tcp_local_port, tcp_public_port) = tcp_probe;
+    let platform = crate::transport::current_platform().to_string();
+    let (supports_fake_tcp, supports_esp, supports_gre) =
+        crate::transport::probe_raw_capabilities();
 
     let public_ipv4 = samples.last().map(|s| s.ip().to_string());
     let last_public_port = samples.last().map(|s| s.port());
@@ -501,7 +507,78 @@ pub async fn build_nat_profile(
         public_ipv6,
         upnp_addr,
         local_addrs,
+        platform,
+        supports_tcp_p2p: true,
+        supports_fake_tcp,
+        supports_esp,
+        supports_gre,
+        tcp_public_port,
+        tcp_local_port,
     }
+}
+
+/// Fast RFC 5389 STUN-over-TCP probe to discover our public TCP mapped port
+/// using a reusable local TCP port for RFC 5382 TCP Simultaneous Open.
+async fn probe_tcp_public_port(stun_servers: &[String]) -> (Option<u16>, Option<u16>) {
+    use socket2::{Domain, Protocol, Socket, Type};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tcp_candidates = [
+        "stun.stunprotocol.org:3478",
+        "stun.l.google.com:19302",
+        "stun1.l.google.com:19302",
+    ];
+
+    for server in tcp_candidates
+        .iter()
+        .copied()
+        .chain(stun_servers.iter().map(|s| s.as_str()).take(2))
+    {
+        let target = match timeout(Duration::from_millis(500), lookup_host(server)).await {
+            Ok(Ok(mut addrs)) => match addrs.find(|a| a.is_ipv4()) {
+                Some(a) => a,
+                None => continue,
+            },
+            _ => continue,
+        };
+
+        let sock = match Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let _ = sock.set_reuse_address(true);
+        #[cfg(unix)]
+        let _ = sock.set_reuse_port(true);
+        let _ = sock.set_nonblocking(true);
+        let bind_addr: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        if sock.bind(&bind_addr.into()).is_err() {
+            continue;
+        }
+        let local_port = sock
+            .local_addr()
+            .ok()
+            .and_then(|a| a.as_socket())
+            .map(|s| s.port());
+        let tcp_sock = tokio::net::TcpSocket::from_std_stream(sock.into());
+        let mut stream = match timeout(Duration::from_millis(700), tcp_sock.connect(target)).await {
+            Ok(Ok(s)) => s,
+            _ => continue,
+        };
+        let (req, tx_id) = build_binding_request();
+        if timeout(Duration::from_millis(400), stream.write_all(&req))
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        let mut buf = [0u8; 256];
+        if let Ok(Ok(n)) = timeout(Duration::from_millis(600), stream.read(&mut buf)).await {
+            if let Some(mapped) = parse_binding_response(&buf[..n], &tx_id) {
+                return (local_port, Some(mapped.port()));
+            }
+        }
+    }
+    (None, None)
 }
 
 /// Merge newly probed STUN IPv4 samples into a cross-retry history (up to `max_history` samples

@@ -54,7 +54,7 @@ enum PeerRoute {
     LanForwardPaused,
     Relay,
     DirectUdp {
-        socket: Arc<UdpSocket>,
+        socket: crate::transport::DirectTransport,
         peer_addr: SocketAddr,
         strategy: String,
         last_seen: Instant,
@@ -909,7 +909,7 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
                 continue;
             }
             let ts_bytes = now_us().to_be_bytes();
-            let targets: Vec<(Arc<UdpSocket>, SocketAddr, u64)> = {
+            let targets: Vec<(crate::transport::DirectTransport, SocketAddr, u64)> = {
                 let guard = peers_escort.read().await;
                 guard
                     .values()
@@ -1751,7 +1751,7 @@ async fn resolve_next_hop_udp(
     neighbor_map: &NeighborMap,
     dst_vip: Ipv4Addr,
     max_hops: u8,
-) -> Option<(Arc<UdpSocket>, SocketAddr, u64)> {
+) -> Option<(crate::transport::DirectTransport, SocketAddr, u64)> {
     let guard = peers.read().await;
     if let Some(st) = guard.get(&dst_vip) {
         if let PeerRoute::DirectUdp {
@@ -3501,12 +3501,18 @@ async fn register_and_punch_peer(
                                 DecodeE2eeResult::Invalid => {}
                             },
                             Ok(Err(e)) => {
-                                if e.kind() == std::io::ErrorKind::ConnectionReset
-                                    || e.raw_os_error() == Some(10054)
+                                if direct_sock.is_udp()
+                                    && (e.kind() == std::io::ErrorKind::ConnectionReset
+                                        || e.raw_os_error() == Some(10054))
                                 {
                                     continue;
                                 }
-                                warn!("[Mesh {}] Direct UDP recv error: {}", remote_vip, e);
+                                warn!(
+                                    "[Mesh {}] Direct {} recv error: {}",
+                                    remote_vip,
+                                    direct_sock.kind_label(),
+                                    e
+                                );
                                 break;
                             }
                         }

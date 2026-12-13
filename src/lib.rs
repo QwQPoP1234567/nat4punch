@@ -7,6 +7,7 @@ pub mod protocol;
 pub mod punch;
 pub mod state;
 pub mod stun;
+pub mod transport;
 pub mod tun_dev;
 pub mod tunnel;
 pub mod updater;

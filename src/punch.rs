@@ -1,4 +1,7 @@
 use crate::protocol::{decode_frame, encode_frame, FrameType, NatProfile, NatType};
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+use crate::transport::derive_tunnel_spi;
+use crate::transport::{derive_fake_tcp_port, DirectTransport};
 use anyhow::{anyhow, Result};
 use rand::seq::SliceRandom;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -49,9 +52,9 @@ impl Default for PunchConfig {
     }
 }
 
-/// Successful P2P hole-punch result.
+/// Successful P2P hole-punch result (supports UDP, TCP P2P, Fake-TCP, ESP-50, and GRE-47).
 pub struct PunchSuccess {
-    pub socket: Arc<UdpSocket>,
+    pub socket: DirectTransport,
     pub peer_addr: SocketAddr,
     pub strategy: String,
 }
@@ -126,15 +129,36 @@ pub async fn punch_hole(
         "AGGRESSIVE"
     };
     info!(
-        "Starting {} P2P punch: local={:?} vs remote={:?} (sockets={}, waves={}, fanout={}, predict=±{})",
+        "Starting {} P2P punch: local={:?} ({}) vs remote={:?} ({}) (sockets={}, waves={}, fanout={}, predict=±{})",
         mode_tag,
         local_profile.nat_type,
+        if local_profile.platform.is_empty() { "unknown" } else { &local_profile.platform },
         remote_profile.nat_type,
+        if remote_profile.platform.is_empty() { "unknown" } else { &remote_profile.platform },
         cfg.birthday_sockets,
         cfg.birthday_waves,
         cfg.fanout_per_socket,
         cfg.predict_window
     );
+
+    // Signaling capability negotiation: only enable transport methods supported by BOTH sides.
+    let can_tcp_p2p = local_profile.supports_tcp_p2p && remote_profile.supports_tcp_p2p;
+    let can_fake_tcp = local_profile.supports_fake_tcp && remote_profile.supports_fake_tcp;
+    let can_esp = local_profile.supports_esp && remote_profile.supports_esp;
+    let can_gre = local_profile.supports_gre && remote_profile.supports_gre;
+    if !can_fake_tcp && !can_esp && !can_gre {
+        info!(
+            "能力协商: 本端={} / 对端={} -> 跳过 Raw 通道 (Fake-TCP/ESP/GRE)，启用 UDP + TCP-P2P({})",
+            if local_profile.platform.is_empty() { "unknown" } else { &local_profile.platform },
+            if remote_profile.platform.is_empty() { "unknown" } else { &remote_profile.platform },
+            if can_tcp_p2p { "开启" } else { "关闭" }
+        );
+    } else {
+        info!(
+            "能力协商: 双端均支持进阶通道 -> TCP-P2P={}, Fake-TCP={}, ESP(50)={}, GRE(47)={}",
+            can_tcp_p2p, can_fake_tcp, can_esp, can_gre
+        );
+    }
 
     // Default low-TTL pre-punch (TTL=4) opens local NAT/CGNAT mapping without reaching remote
     // firewall/IDS before peer sends back (Yuan Wei et al. / NATBLASTER literature technique).
@@ -672,6 +696,18 @@ pub async fn punch_hole(
                 return Ok(ok);
             }
         }
+        if let Ok(ok) = try_advanced_protocol_bypass(
+            session_id,
+            is_initiator,
+            local_v4.clone(),
+            local_profile,
+            remote_profile,
+            remote_ip,
+        )
+        .await
+        {
+            return Ok(ok);
+        }
         return Err(anyhow!("[{}] timed out after {}s", strategy, total_window.as_secs()));
     }
 
@@ -713,6 +749,18 @@ pub async fn punch_hole(
             sweep_batch,
             total_window,
             strategy,
+        )
+        .await
+        {
+            return Ok(ok);
+        }
+        if let Ok(ok) = try_advanced_protocol_bypass(
+            session_id,
+            is_initiator,
+            local_v4.clone(),
+            local_profile,
+            remote_profile,
+            remote_ip,
         )
         .await
         {
@@ -762,28 +810,18 @@ pub async fn punch_hole(
         }
     }
 
-    // Stage 6D: RFC 5382 TCP Simultaneous Open probe (auxiliary firewall-state opener for strict CGNAT)
-    if let Some(rp) = remote_profile.last_public_port {
-        let tcp_target = SocketAddr::new(IpAddr::V4(remote_ip), rp);
-        if tcp_simultaneous_open_probe(session_id, tcp_target, Duration::from_millis(1200)).await {
-            info!(
-                "Stage 6D (TCP-SimOpen): RFC 5382 TCP simultaneous open succeeded to {} -> retrying fast UDP lock!",
-                tcp_target
-            );
-            if let Ok(ok) = single_socket_punch(
-                session_id,
-                is_initiator,
-                local_v4.clone(),
-                &[tcp_target],
-                0,
-                Duration::from_millis(1200),
-                "TCP-Assisted-UDP-Direct",
-            )
-            .await
-            {
-                return Ok(ok);
-            }
-        }
+    // Stage 6D~6G: Unified Advanced Protocol Bypass (QUIC Path-Challenge -> TCP-P2P -> Fake-TCP -> ESP-50 -> GRE-47)
+    if let Ok(ok) = try_advanced_protocol_bypass(
+        session_id,
+        is_initiator,
+        local_v4.clone(),
+        local_profile,
+        remote_profile,
+        remote_ip,
+    )
+    .await
+    {
+        return Ok(ok);
     }
 
     Err(anyhow!(
@@ -1008,7 +1046,7 @@ async fn port_preservation_strike(
             }
             info!("[{}] Hole punch SUCCEEDED! peer={}", strategy, peer_addr);
             Ok(PunchSuccess {
-                socket,
+                socket: DirectTransport::from_udp(socket),
                 peer_addr,
                 strategy: strategy.to_string(),
             })
@@ -1106,7 +1144,7 @@ async fn single_socket_continuous_sweep(
         Some(peer_addr) => {
             info!("[{}] Hole punch SUCCEEDED! peer={}", strategy, peer_addr);
             Ok(PunchSuccess {
-                socket,
+                socket: DirectTransport::from_udp(socket),
                 peer_addr,
                 strategy: strategy.to_string(),
             })
@@ -1215,7 +1253,7 @@ async fn single_socket_punch(
         Some(peer_addr) => {
             info!("[{}] Hole punch SUCCEEDED! peer={}", strategy, peer_addr);
             Ok(PunchSuccess {
-                socket,
+                socket: DirectTransport::from_udp(socket),
                 peer_addr,
                 strategy: strategy.to_string(),
             })
@@ -1353,7 +1391,7 @@ async fn multi_socket_matrix_punch(
             }
             info!("[{}] Matrix punch SUCCEEDED! peer={}", strategy, peer_addr);
             Ok(PunchSuccess {
-                socket,
+                socket: DirectTransport::from_udp(socket),
                 peer_addr,
                 strategy: strategy.to_string(),
             })
@@ -1362,32 +1400,385 @@ async fn multi_socket_matrix_punch(
     }
 }
 
-/// RFC 5382 TCP Simultaneous Open auxiliary probe:
-/// Binds a reusable local TCP port derived deterministically from `session_id` and attempts
-/// simultaneous outbound TCP connect to the peer's public endpoint.
-async fn tcp_simultaneous_open_probe(
+/// Unified Stage 6D~6G Advanced Protocol Bypass Suite:
+/// - Method 16: QUIC-style Path-Challenge Multi-Candidate Validation (`draft-seemann-quic-nat-traversal`)
+/// - Method 17: Full-Platform RFC 5382 TCP Simultaneous Open P2P Tunnel (`TCP-P2P-Direct`)
+/// - Method 18: Linux/Synology Raw Fake-TCP Pseudo-State-Machine (`Fake-TCP-Raw`, skipped on Android/Windows)
+/// - Method 19: Linux/Synology IPsec ESP Protocol 50 Bypass (`ESP-Proto50-Direct`, skipped on Android/Windows)
+/// - Method 20: Linux/Synology GRE Protocol 47 Bypass (`GRE-Proto47-Direct`, skipped on Android/Windows)
+async fn try_advanced_protocol_bypass(
     session_id: u64,
-    remote_target: SocketAddr,
-    probe_timeout: Duration,
-) -> bool {
-    let shared_port = 24000u16 + (session_id % 30000) as u16;
-    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), shared_port);
-    let sock = match Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    let _ = sock.set_reuse_address(true);
-    #[cfg(unix)]
+    is_initiator: bool,
+    local_v4: Arc<UdpSocket>,
+    local_profile: &NatProfile,
+    remote_profile: &NatProfile,
+    remote_ip: Ipv4Addr,
+) -> Result<PunchSuccess> {
+    // 1. Method 16: QUIC-style Path-Challenge rapid multi-candidate validation (handles CGNAT port rebinding)
     {
-        let _ = sock.set_reuse_port(true);
+        let mut candidates: Vec<SocketAddr> = Vec::new();
+        for &s in &remote_profile.samples {
+            if s.is_ipv4() && !candidates.contains(&s) {
+                candidates.push(s);
+            }
+        }
+        if let Some(base) = remote_profile.last_public_port {
+            for delta in [0i32, 1, -1, 2, -2, 3, -3, 4, -4, 8, -8, 16, -16] {
+                let p = (base as i32 + delta).clamp(1024, 65535) as u16;
+                let a = SocketAddr::new(IpAddr::V4(remote_ip), p);
+                if !candidates.contains(&a) {
+                    candidates.push(a);
+                }
+            }
+        }
+        if !candidates.is_empty() {
+            info!(
+                "Stage 6D-0 (QUIC-PathChallenge): validating {} drifted/sample candidate paths on {}",
+                candidates.len(),
+                remote_ip
+            );
+            if let Ok(ok) = single_socket_punch(
+                session_id,
+                is_initiator,
+                local_v4.clone(),
+                &candidates,
+                0,
+                Duration::from_millis(1400),
+                "QUIC-PathChallenge-Direct",
+            )
+            .await
+            {
+                return Ok(ok);
+            }
+        }
     }
-    let _ = sock.set_nonblocking(true);
-    if sock.bind(&bind_addr.into()).is_err() {
-        return false;
+
+    // 2. Method 17: Full-Platform RFC 5382 TCP Simultaneous Open P2P Tunnel (Win/Linux/Synology/Android)
+    if local_profile.supports_tcp_p2p && remote_profile.supports_tcp_p2p {
+        if let Ok(ok) = tcp_p2p_simultaneous_open_tunnel(
+            session_id,
+            is_initiator,
+            local_profile,
+            remote_profile,
+            remote_ip,
+            Duration::from_millis(2400),
+        )
+        .await
+        {
+            return Ok(ok);
+        }
     }
-    let std_listener_or_stream = tokio::net::TcpSocket::from_std_stream(sock.into());
-    matches!(
-        timeout(probe_timeout, std_listener_or_stream.connect(remote_target)).await,
-        Ok(Ok(_))
-    )
+
+    // 3. Methods 18/19/20: Linux/Synology Raw Socket Bypasses (signaling-negotiated; auto-skipped on Android/Windows)
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    {
+        let local_ip = local_profile
+            .local_addrs
+            .iter()
+            .find_map(|a| match a.ip() {
+                IpAddr::V4(v4) if !v4.is_loopback() => Some(v4),
+                _ => None,
+            })
+            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+
+        // Method 18: Raw Fake-TCP (udp2raw-style TCP pseudo-state-machine)
+        if local_profile.supports_fake_tcp && remote_profile.supports_fake_tcp && !local_ip.is_unspecified() {
+            let (lp, rp) = if is_initiator {
+                (
+                    derive_fake_tcp_port(session_id, 1),
+                    derive_fake_tcp_port(session_id, 2),
+                )
+            } else {
+                (
+                    derive_fake_tcp_port(session_id, 2),
+                    derive_fake_tcp_port(session_id, 1),
+                )
+            };
+            info!(
+                "Stage 6E (Fake-TCP-Raw): starting Raw Socket TCP pseudo-state-machine {}:{} -> {}:{}",
+                local_ip, lp, remote_ip, rp
+            );
+            if let Ok(ok) = raw_tunnel_punch(
+                session_id,
+                is_initiator,
+                crate::transport::linux_raw::RawMode::FakeTcp {
+                    local_ip,
+                    local_port: lp,
+                    remote_port: rp,
+                },
+                remote_ip,
+                Duration::from_millis(2200),
+                "Fake-TCP-Raw",
+            )
+            .await
+            {
+                return Ok(ok);
+            }
+        }
+
+        // Method 19: IPsec ESP (Protocol 50) VPN Pass-through
+        if local_profile.supports_esp && remote_profile.supports_esp {
+            let spi = derive_tunnel_spi(session_id);
+            info!(
+                "Stage 6F (ESP-Proto50-Direct): attempting IPsec ESP Protocol 50 bypass (SPI=0x{:08x}) -> {}",
+                spi, remote_ip
+            );
+            if let Ok(ok) = raw_tunnel_punch(
+                session_id,
+                is_initiator,
+                crate::transport::linux_raw::RawMode::Esp { spi },
+                remote_ip,
+                Duration::from_millis(1600),
+                "ESP-Proto50-Direct",
+            )
+            .await
+            {
+                return Ok(ok);
+            }
+        }
+
+        // Method 20: GRE (Protocol 47) VPN Pass-through
+        if local_profile.supports_gre && remote_profile.supports_gre {
+            let key = derive_tunnel_spi(session_id);
+            info!(
+                "Stage 6G (GRE-Proto47-Direct): attempting GRE Protocol 47 bypass (Key=0x{:08x}) -> {}",
+                key, remote_ip
+            );
+            if let Ok(ok) = raw_tunnel_punch(
+                session_id,
+                is_initiator,
+                crate::transport::linux_raw::RawMode::Gre { key },
+                remote_ip,
+                Duration::from_millis(1600),
+                "GRE-Proto47-Direct",
+            )
+            .await
+            {
+                return Ok(ok);
+            }
+        }
+    }
+
+    Err(anyhow!("advanced protocol bypasses did not connect"))
+}
+
+/// Method 17: Full-platform RFC 5382 TCP Simultaneous Open P2P Data Tunnel.
+/// Uses `SO_REUSEADDR` (+ `SO_REUSEPORT` on Unix) to simultaneously listen and connect across
+/// candidate TCP endpoints, then verifies `session_id` with framed `PunchProbe`/`PunchAck`.
+async fn tcp_p2p_simultaneous_open_tunnel(
+    session_id: u64,
+    is_initiator: bool,
+    local_profile: &NatProfile,
+    remote_profile: &NatProfile,
+    remote_ip: Ipv4Addr,
+    total_timeout: Duration,
+) -> Result<PunchSuccess> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let shared_port = derive_fake_tcp_port(session_id, 0);
+    let local_port = local_profile.tcp_local_port.unwrap_or(shared_port);
+
+    let mut remote_ports: Vec<u16> = Vec::new();
+    if let Some(p) = remote_profile.tcp_public_port {
+        remote_ports.push(p);
+    }
+    if !remote_ports.contains(&shared_port) {
+        remote_ports.push(shared_port);
+    }
+    if let Some(p) = remote_profile.last_public_port {
+        if !remote_ports.contains(&p) {
+            remote_ports.push(p);
+        }
+    }
+    if remote_ports.is_empty() {
+        return Err(anyhow!("no TCP candidate ports"));
+    }
+
+    info!(
+        "Stage 6D (TCP-P2P-Direct): RFC 5382 TCP Simultaneous Open local_port={} -> {}:{:?}",
+        local_port, remote_ip, remote_ports
+    );
+
+    let (win_tx, mut win_rx) = mpsc::channel::<(tokio::net::TcpStream, SocketAddr)>(2);
+    let mut handles = Vec::new();
+
+    // Passive reusable TcpListener on `local_port` (catches peer's SYN if our NAT maps passively)
+    if let Ok(lsock) = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)) {
+        let _ = lsock.set_reuse_address(true);
+        #[cfg(unix)]
+        let _ = lsock.set_reuse_port(true);
+        let _ = lsock.set_nonblocking(true);
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), local_port);
+        if lsock.bind(&bind_addr.into()).is_ok() && lsock.listen(8).is_ok() {
+            if let Ok(listener) = tokio::net::TcpListener::from_std(lsock.into()) {
+                let tx = win_tx.clone();
+                handles.push(tokio::spawn(async move {
+                    if let Ok((stream, addr)) = listener.accept().await {
+                        let _ = tx.send((stream, addr)).await;
+                    }
+                }));
+            }
+        }
+    }
+
+    // Active simultaneous outbound TCP connect tasks (with jittered retry to survive premature RST)
+    for (idx, rp) in remote_ports.into_iter().take(3).enumerate() {
+        let target = SocketAddr::new(IpAddr::V4(remote_ip), rp);
+        let tx = win_tx.clone();
+        handles.push(tokio::spawn(async move {
+            for attempt in 0..3u64 {
+                if attempt > 0 {
+                    sleep(Duration::from_millis(220 + idx as u64 * 40)).await;
+                }
+                let sock = match Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)) {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                let _ = sock.set_reuse_address(true);
+                #[cfg(unix)]
+                let _ = sock.set_reuse_port(true);
+                let _ = sock.set_nonblocking(true);
+                let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), local_port);
+                if sock.bind(&bind_addr.into()).is_err() {
+                    // Fallback to ephemeral port if OS rejects reuse bind
+                    let any = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+                    let _ = sock.bind(&any.into());
+                }
+                let tcp_sock = tokio::net::TcpSocket::from_std_stream(sock.into());
+                if let Ok(Ok(stream)) =
+                    timeout(Duration::from_millis(750), tcp_sock.connect(target)).await
+                {
+                    let peer = stream.peer_addr().unwrap_or(target);
+                    let _ = tx.send((stream, peer)).await;
+                    return;
+                }
+            }
+        }));
+    }
+    drop(win_tx);
+
+    let connected = timeout(total_timeout, win_rx.recv()).await;
+    for h in handles {
+        h.abort();
+    }
+
+    let (mut stream, peer_addr) = match connected {
+        Ok(Some(pair)) => pair,
+        _ => return Err(anyhow!("TCP-P2P-Direct timed out")),
+    };
+
+    // Framed N4P1 session verification over the newly established TCP stream
+    let _ = stream.set_nodelay(true);
+    let handshake_pkt = encode_frame(
+        if is_initiator {
+            FrameType::PunchAck
+        } else {
+            FrameType::PunchSyn
+        },
+        session_id,
+        b"tcp-p2p",
+    );
+    let hdr = (handshake_pkt.len() as u16).to_be_bytes();
+    timeout(Duration::from_millis(600), async {
+        stream.write_all(&hdr).await?;
+        stream.write_all(&handshake_pkt).await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow!("TCP-P2P handshake write timeout"))??;
+
+    let mut len_buf = [0u8; 2];
+    timeout(Duration::from_millis(800), stream.read_exact(&mut len_buf))
+        .await
+        .map_err(|_| anyhow!("TCP-P2P handshake read timeout"))??;
+    let flen = u16::from_be_bytes(len_buf) as usize;
+    if flen == 0 || flen > 4096 {
+        return Err(anyhow!("TCP-P2P invalid handshake frame len"));
+    }
+    let mut fbuf = vec![0u8; flen];
+    timeout(Duration::from_millis(800), stream.read_exact(&mut fbuf))
+        .await
+        .map_err(|_| anyhow!("TCP-P2P handshake body timeout"))??;
+
+    match decode_frame(&fbuf) {
+        Some((FrameType::PunchSyn | FrameType::PunchAck, sid, _)) if sid == session_id => {
+            info!(
+                "[TCP-P2P-Direct] RFC 5382 TCP P2P tunnel ESTABLISHED! peer={}",
+                peer_addr
+            );
+            Ok(PunchSuccess {
+                socket: DirectTransport::from_tcp(stream, peer_addr),
+                peer_addr,
+                strategy: "TCP-P2P-Direct".to_string(),
+            })
+        }
+        _ => Err(anyhow!("TCP-P2P session verification failed")),
+    }
+}
+
+/// Methods 18/19/20: Linux/Synology Raw Socket handshake for Fake-TCP, ESP(50), and GRE(47).
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+async fn raw_tunnel_punch(
+    session_id: u64,
+    is_initiator: bool,
+    mode: crate::transport::linux_raw::RawMode,
+    remote_ip: Ipv4Addr,
+    total_timeout: Duration,
+    strategy: &str,
+) -> Result<PunchSuccess> {
+    let link = Arc::new(crate::transport::linux_raw::RawTunnelLink::new(
+        mode, remote_ip,
+    )?);
+    let probe_pkt = encode_frame(FrameType::PunchSyn, session_id, b"raw-probe");
+    let ack_pkt = encode_frame(FrameType::PunchAck, session_id, b"raw-ack");
+
+    // For Fake-TCP, prime CGNAT stateful TCP table with SYN -> SYN-ACK -> ACK before data frames
+    if matches!(mode, crate::transport::linux_raw::RawMode::FakeTcp { .. }) {
+        for _ in 0..2 {
+            let _ = link.send_fake_tcp_flags(0x02, &[]).await; // SYN
+            sleep(Duration::from_millis(80)).await;
+        }
+        let _ = link.send_fake_tcp_flags(0x12, &[]).await; // SYN|ACK
+        sleep(Duration::from_millis(60)).await;
+        let _ = link.send_fake_tcp_flags(0x10, &[]).await; // ACK
+    }
+
+    let deadline = Instant::now() + total_timeout;
+    let mut recv_buf = vec![0u8; 4096];
+    let mut got_peer = false;
+
+    while Instant::now() < deadline {
+        let pkt = if got_peer || is_initiator {
+            &ack_pkt
+        } else {
+            &probe_pkt
+        };
+        let _ = link.send(pkt).await;
+
+        match timeout(Duration::from_millis(160), link.recv(&mut recv_buf)).await {
+            Ok(Ok((n, peer_addr))) => {
+                if let Some((ft, sid, _)) = decode_frame(&recv_buf[..n]) {
+                    if sid == session_id
+                        && matches!(ft, FrameType::PunchSyn | FrameType::PunchAck)
+                    {
+                        got_peer = true;
+                        for _ in 0..3 {
+                            let _ = link.send(&ack_pkt).await;
+                        }
+                        if is_initiator || ft == FrameType::PunchAck {
+                            info!("[{}] Raw tunnel SUCCEEDED! peer={}", strategy, peer_addr);
+                            return Ok(PunchSuccess {
+                                socket: DirectTransport::Raw(link),
+                                peer_addr,
+                                strategy: strategy.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            _ => continue,
+        }
+    }
+
+    Err(anyhow!("[{}] timed out", strategy))
 }

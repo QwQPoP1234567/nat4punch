@@ -155,19 +155,13 @@ async fn test_dual_sequential_nat4_port_prediction_punch() {
         nat_type: NatType::SymmetricEasyInc { step: 2 },
         public_ipv4: Some("127.0.0.1".to_string()),
         last_public_port: Some(real_port_a.saturating_sub(2)),
-        samples: vec![],
-        public_ipv6: None,
-        upnp_addr: None,
-        local_addrs: vec![],
+        ..NatProfile::default()
     };
     let profile_b = NatProfile {
         nat_type: NatType::SymmetricEasyDec { step: 3 },
         public_ipv4: Some("127.0.0.1".to_string()),
         last_public_port: Some(real_port_b.saturating_add(3)),
-        samples: vec![],
-        public_ipv6: None,
-        upnp_addr: None,
-        local_addrs: vec![],
+        ..NatProfile::default()
     };
 
     let cfg = PunchConfig {
@@ -227,10 +221,7 @@ async fn test_dual_pba_block_strike_punch() {
         },
         public_ipv4: Some("127.0.0.1".to_string()),
         last_public_port: Some(pa),
-        samples: vec![],
-        public_ipv6: None,
-        upnp_addr: None,
-        local_addrs: vec![],
+        ..NatProfile::default()
     };
     let profile_b = NatProfile {
         nat_type: NatType::SymmetricPortBlock {
@@ -239,10 +230,7 @@ async fn test_dual_pba_block_strike_punch() {
         },
         public_ipv4: Some("127.0.0.1".to_string()),
         last_public_port: Some(pb),
-        samples: vec![],
-        public_ipv6: None,
-        upnp_addr: None,
-        local_addrs: vec![],
+        ..NatProfile::default()
     };
 
     let cfg = PunchConfig {
@@ -303,7 +291,7 @@ async fn test_tcp_over_udp_tunnel_end_to_end() {
     let t_a = tokio::spawn(async move {
         let _ = run_tunnel(
             TunnelTransport::DirectUdp {
-                socket: sock_a,
+                socket: nat4punch::transport::DirectTransport::from_udp(sock_a),
                 peer_addr: addr_b,
                 strategy: "Test".into(),
             },
@@ -318,7 +306,7 @@ async fn test_tcp_over_udp_tunnel_end_to_end() {
     let t_b = tokio::spawn(async move {
         let _ = run_tunnel(
             TunnelTransport::DirectUdp {
-                socket: sock_b,
+                socket: nat4punch::transport::DirectTransport::from_udp(sock_b),
                 peer_addr: addr_a,
                 strategy: "Test".into(),
             },

@@ -45,7 +45,11 @@ impl NatType {
     }
 }
 
-/// Result of probing local network / NAT behavior.
+fn default_true() -> bool {
+    true
+}
+
+/// Result of probing local network / NAT behavior + platform transport capabilities.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NatProfile {
     pub nat_type: NatType,
@@ -57,10 +61,52 @@ pub struct NatProfile {
     pub samples: Vec<SocketAddr>,
     /// Public IPv6 endpoint observed via IPv6 STUN (if available).
     pub public_ipv6: Option<SocketAddr>,
-    /// External IPv4 endpoint mapped via UPnP IGD / NAT-PMP (if available).
+    /// External IPv4 endpoint mapped via UPnP IGD / NAT-PMP / PCP (if available).
     pub upnp_addr: Option<SocketAddr>,
     /// Local LAN addresses (for same-LAN direct shortcut).
     pub local_addrs: Vec<SocketAddr>,
+    /// Runtime platform tag ("android", "windows", "linux", "macos") for capability negotiation.
+    #[serde(default)]
+    pub platform: String,
+    /// Whether this peer supports full-platform RFC 5382 TCP Simultaneous Open P2P tunnel.
+    #[serde(default = "default_true")]
+    pub supports_tcp_p2p: bool,
+    /// Whether this peer supports Linux Raw Fake-TCP (SOCK_RAW + IPPROTO_TCP). False on Android/Windows.
+    #[serde(default)]
+    pub supports_fake_tcp: bool,
+    /// Whether this peer supports Linux Raw IPsec ESP (Protocol 50). False on Android/Windows.
+    #[serde(default)]
+    pub supports_esp: bool,
+    /// Whether this peer supports Linux Raw GRE (Protocol 47). False on Android/Windows.
+    #[serde(default)]
+    pub supports_gre: bool,
+    /// Observed public TCP mapped port (via TCP STUN, if reachable) for RFC 5382 Simultaneous Open.
+    #[serde(default)]
+    pub tcp_public_port: Option<u16>,
+    /// Local reusable TCP port bound during TCP STUN probe.
+    #[serde(default)]
+    pub tcp_local_port: Option<u16>,
+}
+
+impl Default for NatProfile {
+    fn default() -> Self {
+        Self {
+            nat_type: NatType::Unknown,
+            public_ipv4: None,
+            last_public_port: None,
+            samples: Vec::new(),
+            public_ipv6: None,
+            upnp_addr: None,
+            local_addrs: Vec::new(),
+            platform: String::new(),
+            supports_tcp_p2p: true,
+            supports_fake_tcp: false,
+            supports_esp: false,
+            supports_gre: false,
+            tcp_public_port: None,
+            tcp_local_port: None,
+        }
+    }
 }
 
 /// Summary of a peer in a multi-peer Mesh room.
