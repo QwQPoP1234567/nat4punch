@@ -12,7 +12,7 @@ import java.util.concurrent.Executors
 
 /**
  * Lightweight zero-dependency HTTP client communicating with the local embedded Rust API
- * (`http://127.0.0.1:17080/api/*`).
+ * (`http://127.0.0.1:17080/api/...`).
  */
 class LocalApiClient(private val baseUrl: String) {
     private val executor = Executors.newFixedThreadPool(3)
