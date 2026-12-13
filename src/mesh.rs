@@ -2478,6 +2478,13 @@ async fn register_and_punch_peer(
                 !punch_cfg.disable_upnp,
             )
             .await;
+            local_profile.punch_tier = if punch_cfg.birthday_sockets >= 1024 {
+                3
+            } else if punch_cfg.birthday_sockets <= 256 {
+                1
+            } else {
+                2
+            };
             merge_nat_samples(&mut local_profile, &mut history_samples, 32);
             // If STUN transiently failed due to NAT pressure, fall back to our last known good IPv4 profile
             if local_profile.public_ipv4.is_none() {

@@ -634,6 +634,7 @@ pub async fn build_nat_profile(
         tcp_local_port,
         port_velocity_per_sec,
         extra_ipv6_addrs,
+        punch_tier: 2,
     }
 }
 

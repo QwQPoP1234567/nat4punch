@@ -98,6 +98,9 @@ pub struct NatProfile {
     /// Additional global IPv6 endpoints (e.g. RFC 4941 privacy + EUI-64 addresses) for multi-IPv6 racing.
     #[serde(default)]
     pub extra_ipv6_addrs: Vec<SocketAddr>,
+    /// Local punch intensity tier (1=mild, 2=aggressive, 3=extreme) so both peers synchronize stage durations.
+    #[serde(default)]
+    pub punch_tier: u8,
 }
 
 impl Default for NatProfile {
@@ -121,6 +124,7 @@ impl Default for NatProfile {
             tcp_local_port: None,
             port_velocity_per_sec: None,
             extra_ipv6_addrs: Vec::new(),
+            punch_tier: 2,
         }
     }
 }

@@ -66,7 +66,7 @@ flowchart LR
 | **前置 2** | **并行探测与端口映射** | 并发执行：多网卡内网 IPv4 枚举（过滤 Fake-IP/TUN） + 12 次 IPv4 STUN（含**时间-端口速度 $V$ 测量**与 **PBA $2^n$ 块对齐**） + 多全局 IPv6 枚举 + **UPnP IGD / NAT-PMP / 多跳 PCP v2 (RFC 6887)** + **TCP STUN 公网映射探测** |
 | **前置 3** | **起跑前 3 次刷新 + 跨轮次累积画像** | 消除冷启动偏移，多轮累积收敛步长与端口块边界 |
 | **前置 4** | **信令优先级排队 + DCUtR RTT 同步** | 按网络易通优先级（双 IPv6 > Cone > 顺序 > PBA > 双随机）依次打洞；快端延迟 `RTT/2` 对齐起跑时刻 |
-| **前置 5** | **信令能力协商** | 双方交换平台与权限：`Android / Windows` 自动跳过 Raw 通道（Stage 6E~6I） |
+| **前置 5** | **信令能力协商 + 时间轴对齐** | 双方交换平台权限（`Android/Windows` 自动跳过 Raw 通道）与打洞档位，自动按 `max(本端, 对端)` 统一锁定 Stage 6 窗口时长与波数，防止双方阶段错位 |
 
 ### 二、正式打洞尝试顺序（按代码严格执行顺序）
 
@@ -79,24 +79,25 @@ flowchart LR
 | **5** | **FastRace C** | `PortPreservation-Strike` | `1.8s` | *(A/B/C 并行)* RFC 4787 源端口保持 + 知名端口（443/53/123 等）96 端口突袭 |
 | **6** | **Stage 4** | `Cone/Predict-Direct` / `Dual-NAT4-PortPrediction-Matrix` | `4s` | Cone 或顺序 NAT4：结合**步长 + 端口速度 $V$** + 低 TTL(`4`) 预打洞矩阵锁定 |
 | **7** | **Stage 5** | `Cone-vs-NAT4-PBA-ExpandingSweep` / `NAT4-PBA-BlockStrike` | `~9s` | 运营商 CGNAT 端口块 (PBA)：`±32 → ±128 → ±512` 三环渐进扩扫 |
-| **8** | **Stage 6A** | `NAT4-PBA-vs-Cone-Punch` / `NAT4-SuperBirthday-MultiSocket` | `18~28s` | 本端随机/PBA vs 对端 Cone/顺序：先 384 反 LRU 稳态池，再平滑扩容至全量池 |
-| **9** | **Stage 6B** | `NAT4-SuperBirthday-PortSpray` | `16~24s` | 本端 Cone/顺序 vs 对端随机/PBA：单 Socket 连续无重复扫射 28k~64.5k 全端口 |
-| **10** | **Stage 6C** | `Dual-Random-NAT4-AggressiveMatrix` | `多波×5s` | 双全随机 NAT4：多波次 `sockets × fanout` 生日悖论随机端口矩阵碰撞 |
+| **8** | **Stage 6A** | `NAT4-PBA-vs-Cone-Punch` / `NAT4-SuperBirthday-MultiSocket` | `16/20/24s` | 本端随机/PBA vs 对端 Cone/顺序：双端时长统一对齐，先 384 反 LRU 稳态池再扩容 |
+| **9** | **Stage 6B** | `NAT4-SuperBirthday-PortSpray` | `16/20/24s` | 本端 Cone/顺序 vs 对端随机/PBA：与 Stage 6A 严格同秒结束，无重复扫射 28k~64.5k 端口 |
+| **10** | **Stage 6C** | `Dual-Random-NAT4-AggressiveMatrix` | `2/4/5波×5s` | 双全随机 NAT4：双端波数统一对齐，多波次 `sockets × fanout` 生日悖论矩阵碰撞 |
 
-### 三、UDP 未命中时的进阶协议绕道顺序（Stage 6D ~ 6I）
+### 三、UDP 未命中时的进阶协议「4.5s 全并发竞速」（Stage 6D ~ 6I）
 
-| 顺序 | Stage | 策略标识 | 耗时 | 适用平台 & 作用 |
+> 所有协商通过的进阶通道在同一个 **4.5 秒共享窗口**内**同时并发开火**（消除双端时差错位，谁先握手成功立刻胜出并取消其余任务）：
+
+| 通道 | Stage | 策略标识 | 窗口 | 适用平台 & 作用 |
 | :-: | :--- | :--- | :-: | :--- |
-| **11** | **Smart Fast-Path** | *(历史最优策略优先)* | `1.6s` | 命中历史成功缓存时（如某条宽带固定 TCP 秒通），优先直奔最优策略 |
-| **12** | **Stage 6D-0** | `QUIC-PathChallenge-Direct` | `1.4s` | 全平台：对历史样本 + 邻近偏移端口并发验证，捕捉 CGNAT 端口漂移 |
-| **13** | **Stage 6D-1** | `N4X-QUIC-Mimic-Direct` | `1.2s` | **全平台（N4X 自创协议）**：UDP 套合法 QUIC v1 Short Header 外壳绕过 DPI 限速 |
-| **14** | **Stage 6D-2** | `N4X-DNS-Mimic-Direct` | `1.2s` | **全平台（N4X 自创协议）**：UDP 套合法 DNS Query Header 外壳绕过严格 UDP 拦截 |
-| **15** | **Stage 6D** | `TCP-P2P-Direct` | `2.4s` | **全平台（ICE-TCP 8 端口矩阵）**：RFC 5382/6544 真 TCP 同时打开承载加密流量，免疫 UDP NAT4 与限速 |
-| **16** | **Stage 6E** | `Fake-TCP-Raw` | `2.2s` | **仅 Linux / 群晖** *(Android/Win 自动跳过)*：Raw Socket 伪 TCP 状态机 + 自动 `iptables` 拦 RST |
-| **17** | **Stage 6F** | `ESP-Proto50-Direct` | `1.6s` | **仅 Linux / 群晖** *(Android/Win 自动跳过)*：IPsec ESP (50) 走网关 VPN Pass-through 白名单 |
-| **18** | **Stage 6G** | `GRE-Proto47-Direct` | `1.6s` | **仅 Linux / 群晖** *(Android/Win 自动跳过)*：GRE (47) 带 Key 无端口隧道透传 |
-| **19** | **Stage 6H** | `ICMP-Echo-Tunnel` | `1.6s` | **仅 Linux / 群晖** *(Android/Win 自动跳过)*：ICMP (1) Echo 隧道穿透严格防火墙 |
-| **20** | **Stage 6I** | `UDPLite-Proto136-Direct` | `1.6s` | **仅 Linux / 群晖** *(Android/Win 自动跳过)*：UDP-Lite (136) 绕开只盯 Protocol 17 的老旧 DPI |
+| **11** | **Stage 6D-0** | `QUIC-PathChallenge-Direct` | `4.5s 并发` | 全平台：对历史样本 + 邻近偏移端口并发验证，捕捉 CGNAT 端口漂移 |
+| **12** | **Stage 6D-1** | `N4X-QUIC-Mimic-Direct` | `4.5s 并发` | **全平台（N4X 自创协议）**：独立 Socket 套合法 QUIC v1 Short Header 绕过 DPI 限速 |
+| **13** | **Stage 6D-2** | `N4X-DNS-Mimic-Direct` | `4.5s 并发` | **全平台（N4X 自创协议）**：独立 Socket 套合法 DNS Query Header 绕过严格 UDP 拦截 |
+| **14** | **Stage 6D** | `TCP-P2P-Direct` | `4.5s 并发` | **全平台（ICE-TCP 8 端口矩阵）**：RFC 5382/6544 真 TCP 同时打开承载加密流量，免疫 UDP NAT4 与限速 |
+| **15** | **Stage 6E** | `Fake-TCP-Raw` | `4.5s 并发` | **仅 Linux / 群晖** *(Android/Win 自动跳过)*：Raw Socket 伪 TCP 状态机 + 自动 `iptables` 拦 RST |
+| **16** | **Stage 6F** | `ESP-Proto50-Direct` | `4.5s 并发` | **仅 Linux / 群晖** *(Android/Win 自动跳过)*：IPsec ESP (50) 走网关 VPN Pass-through 白名单 |
+| **17** | **Stage 6G** | `GRE-Proto47-Direct` | `4.5s 并发` | **仅 Linux / 群晖** *(Android/Win 自动跳过)*：GRE (47) 带 Key 无端口隧道透传 |
+| **18** | **Stage 6H** | `ICMP-Echo-Tunnel` | `4.5s 并发` | **仅 Linux / 群晖** *(Android/Win 自动跳过)*：ICMP (1) Echo 隧道穿透严格防火墙 |
+| **19** | **Stage 6I** | `UDPLite-Proto136-Direct` | `4.5s 并发` | **仅 Linux / 群晖** *(Android/Win 自动跳过)*：UDP-Lite (136) 绕开只盯 Protocol 17 的老旧 DPI |
 
 > **运行期保护**：支持 WireGuard 风格验签端口漂移无感跟随 + 打洞期间已连通链路 2 秒高频保活护航。
 
