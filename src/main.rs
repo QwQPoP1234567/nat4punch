@@ -375,11 +375,26 @@ async fn main() -> Result<()> {
                 println!("   官网成功率大盘: https://p2p2.8615768.xyz/");
                 println!("   匿名统计提示: 默认上报匿名打洞结果(仅含NAT类型/策略/耗时/版本，不含IP与密码)，可在控制台随时关闭");
                 println!("   提示: 保持本窗口运行，所有组网、5s Ping、端口转发均在网页操作");
+                #[cfg(windows)]
+                println!("   托盘: 点击窗口最小化将自动缩小到系统托盘，左键打开控制台，右键可显示/隐藏或退出");
                 println!("   (按 Ctrl-C 或关闭窗口即可安全退出；命令行向导请运行 nat4punch menu)");
                 println!("============================================================\n");
                 info!("本地 Web 控制台已就绪: {}", url);
                 open_browser(&url);
-                tokio::signal::ctrl_c().await?;
+                #[cfg(windows)]
+                {
+                    let mut tray_exit_rx = nat4punch::win_tray::spawn_tray_icon(url.clone());
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = tray_exit_rx.recv() => {
+                            info!("收到系统托盘退出指令，正在安全停止 Mesh VPN...");
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    tokio::signal::ctrl_c().await?;
+                }
                 app_state.stop_vpn().await;
                 Ok(())
             } else {

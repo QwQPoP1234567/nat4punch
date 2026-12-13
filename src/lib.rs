@@ -13,3 +13,5 @@ pub mod tunnel;
 pub mod updater;
 pub mod upnp;
 pub mod web_ui;
+#[cfg(windows)]
+pub mod win_tray;
