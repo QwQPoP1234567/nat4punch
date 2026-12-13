@@ -1,8 +1,27 @@
 use crate::protocol::{decode_frame, encode_frame, FrameType, NatProfile, NatType};
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
 use crate::transport::derive_tunnel_spi;
-use crate::transport::{derive_fake_tcp_port, DirectTransport};
+use crate::transport::{derive_fake_tcp_port, DirectTransport, MimicMode};
 use anyhow::{anyhow, Result};
+use std::collections::HashMap;
+use std::sync::{Mutex as StdMutex, OnceLock};
+
+/// In-memory Smart Fast-Path strategy cache keyed by remote public IPv4.
+/// Remembers which bypass transport (e.g. TCP-P2P / N4X-QUIC / Fake-TCP) succeeded previously
+/// so reconnects skip doomed UDP waves and connect in ~0.5s.
+static STRATEGY_MEMORY: OnceLock<StdMutex<HashMap<Ipv4Addr, String>>> = OnceLock::new();
+
+fn remember_strategy(remote_ip: Ipv4Addr, strategy: &str) {
+    let map = STRATEGY_MEMORY.get_or_init(|| StdMutex::new(HashMap::new()));
+    if let Ok(mut g) = map.lock() {
+        g.insert(remote_ip, strategy.to_string());
+    }
+}
+
+fn recall_strategy(remote_ip: Ipv4Addr) -> Option<String> {
+    let map = STRATEGY_MEMORY.get_or_init(|| StdMutex::new(HashMap::new()));
+    map.lock().ok().and_then(|g| g.get(&remote_ip).cloned())
+}
 use rand::seq::SliceRandom;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -146,17 +165,19 @@ pub async fn punch_hole(
     let can_fake_tcp = local_profile.supports_fake_tcp && remote_profile.supports_fake_tcp;
     let can_esp = local_profile.supports_esp && remote_profile.supports_esp;
     let can_gre = local_profile.supports_gre && remote_profile.supports_gre;
-    if !can_fake_tcp && !can_esp && !can_gre {
+    let can_icmp = local_profile.supports_icmp && remote_profile.supports_icmp;
+    let can_udplite = local_profile.supports_udplite && remote_profile.supports_udplite;
+    if !can_fake_tcp && !can_esp && !can_gre && !can_icmp && !can_udplite {
         info!(
-            "能力协商: 本端={} / 对端={} -> 跳过 Raw 通道 (Fake-TCP/ESP/GRE)，启用 UDP + TCP-P2P({})",
+            "能力协商: 本端={} / 对端={} -> 跳过 Raw 通道 (Fake-TCP/ESP/GRE/ICMP/UDPLite)，启用 UDP + N4X伪装 + TCP-P2P({})",
             if local_profile.platform.is_empty() { "unknown" } else { &local_profile.platform },
             if remote_profile.platform.is_empty() { "unknown" } else { &remote_profile.platform },
             if can_tcp_p2p { "开启" } else { "关闭" }
         );
     } else {
         info!(
-            "能力协商: 双端均支持进阶通道 -> TCP-P2P={}, Fake-TCP={}, ESP(50)={}, GRE(47)={}",
-            can_tcp_p2p, can_fake_tcp, can_esp, can_gre
+            "能力协商: 双端均支持进阶通道 -> TCP-P2P={}, Fake-TCP={}, ESP(50)={}, GRE(47)={}, ICMP(1)={}, UDPLite(136)={}",
+            can_tcp_p2p, can_fake_tcp, can_esp, can_gre, can_icmp, can_udplite
         );
     }
 
@@ -337,27 +358,42 @@ pub async fn punch_hole(
             }));
         }
 
-        // Track B: IPv6 direct punch on independent sock_v6
-        if !cfg.disable_ipv6 && local_profile.public_ipv6.is_some() {
-            if let (Some(sock_v6), Some(remote_v6)) = (&local_v6, remote_profile.public_ipv6) {
-                info!("FastRace Track B (IPv6-Direct): racing -> {}", remote_v6);
-                let tx = race_tx.clone();
-                let s6 = sock_v6.clone();
-                race_handles.push(tokio::spawn(async move {
-                    if let Ok(ok) = single_socket_punch(
-                        session_id,
-                        is_initiator,
-                        s6,
-                        &[remote_v6],
-                        0,
-                        Duration::from_millis(1800),
-                        "IPv6-Direct",
-                    )
-                    .await
-                    {
-                        let _ = tx.send(ok).await;
+        // Track B: Multi-IPv6 Privacy-Rotation direct punch on independent sock_v6
+        if !cfg.disable_ipv6 && (local_profile.public_ipv6.is_some() || !local_profile.extra_ipv6_addrs.is_empty()) {
+            if let Some(sock_v6) = &local_v6 {
+                let mut v6_targets: Vec<SocketAddr> = Vec::new();
+                if let Some(rv6) = remote_profile.public_ipv6 {
+                    v6_targets.push(rv6);
+                }
+                for &ev6 in &remote_profile.extra_ipv6_addrs {
+                    if !v6_targets.contains(&ev6) {
+                        v6_targets.push(ev6);
                     }
-                }));
+                }
+                if !v6_targets.is_empty() {
+                    info!(
+                        "FastRace Track B (Multi-IPv6-Direct): racing {} global IPv6 endpoint(s) -> {:?}",
+                        v6_targets.len(),
+                        v6_targets
+                    );
+                    let tx = race_tx.clone();
+                    let s6 = sock_v6.clone();
+                    race_handles.push(tokio::spawn(async move {
+                        if let Ok(ok) = single_socket_punch(
+                            session_id,
+                            is_initiator,
+                            s6,
+                            &v6_targets,
+                            0,
+                            Duration::from_millis(1800),
+                            "IPv6-Direct",
+                        )
+                        .await
+                        {
+                            let _ = tx.send(ok).await;
+                        }
+                    }));
+                }
             }
         }
 
@@ -847,7 +883,20 @@ pub fn build_predicted_targets(
         NatType::Cone => vec![SocketAddr::new(IpAddr::V4(ip), base)],
         NatType::SymmetricEasyInc { step } => {
             let mut ports = Vec::new();
-            let center = base.saturating_add(step.max(1) as u16);
+            let vel_shift = profile
+                .port_velocity_per_sec
+                .map(|v| (v * 1.2).round() as i32)
+                .unwrap_or(0)
+                .clamp(-128, 128);
+            let center = (base as i32 + step.max(1) + vel_shift).clamp(1024, 65535) as u16;
+            if vel_shift != 0 {
+                for dt_mul in [1i32, 2] {
+                    let vp = (base as i32 + vel_shift * dt_mul).clamp(1024, 65535) as u16;
+                    if !ports.contains(&vp) {
+                        ports.push(vp);
+                    }
+                }
+            }
             for k in 1..=8i32 {
                 let p = (base as i32 + k * step).clamp(1024, 65535) as u16;
                 if !ports.contains(&p) {
@@ -871,7 +920,20 @@ pub fn build_predicted_targets(
         }
         NatType::SymmetricEasyDec { step } => {
             let mut ports = Vec::new();
-            let center = base.saturating_sub(step.max(1) as u16);
+            let vel_shift = profile
+                .port_velocity_per_sec
+                .map(|v| (v * 1.2).round() as i32)
+                .unwrap_or(0)
+                .clamp(-128, 128);
+            let center = (base as i32 - step.max(1) + vel_shift).clamp(1024, 65535) as u16;
+            if vel_shift != 0 {
+                for dt_mul in [1i32, 2] {
+                    let vp = (base as i32 + vel_shift * dt_mul).clamp(1024, 65535) as u16;
+                    if !ports.contains(&vp) {
+                        ports.push(vp);
+                    }
+                }
+            }
             for k in 1..=8i32 {
                 let p = (base as i32 - k * step).clamp(1024, 65535) as u16;
                 if !ports.contains(&p) {
@@ -1414,6 +1476,25 @@ async fn try_advanced_protocol_bypass(
     remote_profile: &NatProfile,
     remote_ip: Ipv4Addr,
 ) -> Result<PunchSuccess> {
+    // 0. Smart Fast-Path: if this remote IP previously succeeded via a specific bypass strategy, try it first!
+    if let Some(prev) = recall_strategy(remote_ip) {
+        if prev == "TCP-P2P-Direct" && local_profile.supports_tcp_p2p && remote_profile.supports_tcp_p2p {
+            info!("Smart Fast-Path: 命中历史最优策略 [TCP-P2P-Direct] -> 优先尝试秒连 {}", remote_ip);
+            if let Ok(ok) = tcp_p2p_simultaneous_open_tunnel(
+                session_id,
+                is_initiator,
+                local_profile,
+                remote_profile,
+                remote_ip,
+                Duration::from_millis(1600),
+            )
+            .await
+            {
+                return Ok(ok);
+            }
+        }
+    }
+
     // 1. Method 16: QUIC-style Path-Challenge rapid multi-candidate validation (handles CGNAT port rebinding)
     {
         let mut candidates: Vec<SocketAddr> = Vec::new();
@@ -1448,12 +1529,53 @@ async fn try_advanced_protocol_bypass(
             )
             .await
             {
+                remember_strategy(remote_ip, &ok.strategy);
+                return Ok(ok);
+            }
+
+            // 1b. Method 24A: N4X Polymorphic QUIC 1-RTT Short Header Mimic (bypasses ISP DPI UDP throttling)
+            info!(
+                "Stage 6D-1 (N4X-QUIC-Mimic-Direct): morphing UDP frames with QUIC v1 Short Header -> {}",
+                remote_ip
+            );
+            if let Ok(ok) = mimic_udp_punch(
+                session_id,
+                is_initiator,
+                local_v4.clone(),
+                &candidates,
+                MimicMode::QuicShort,
+                Duration::from_millis(1200),
+                "N4X-QUIC-Mimic-Direct",
+            )
+            .await
+            {
+                remember_strategy(remote_ip, &ok.strategy);
+                return Ok(ok);
+            }
+
+            // 1c. Method 24B: N4X Polymorphic DNS Query Header Mimic (bypasses strict UDP DPI)
+            info!(
+                "Stage 6D-2 (N4X-DNS-Mimic-Direct): morphing UDP frames with DNS Query Header -> {}",
+                remote_ip
+            );
+            if let Ok(ok) = mimic_udp_punch(
+                session_id,
+                is_initiator,
+                local_v4.clone(),
+                &candidates,
+                MimicMode::DnsQuery,
+                Duration::from_millis(1200),
+                "N4X-DNS-Mimic-Direct",
+            )
+            .await
+            {
+                remember_strategy(remote_ip, &ok.strategy);
                 return Ok(ok);
             }
         }
     }
 
-    // 2. Method 17: Full-Platform RFC 5382 TCP Simultaneous Open P2P Tunnel (Win/Linux/Synology/Android)
+    // 2. Method 17 + 23: Full-Platform RFC 5382/6544 ICE-TCP Multi-Port Simultaneous Open Matrix (Win/Linux/Synology/Android)
     if local_profile.supports_tcp_p2p && remote_profile.supports_tcp_p2p {
         if let Ok(ok) = tcp_p2p_simultaneous_open_tunnel(
             session_id,
@@ -1465,11 +1587,12 @@ async fn try_advanced_protocol_bypass(
         )
         .await
         {
+            remember_strategy(remote_ip, &ok.strategy);
             return Ok(ok);
         }
     }
 
-    // 3. Methods 18/19/20: Linux/Synology Raw Socket Bypasses (signaling-negotiated; auto-skipped on Android/Windows)
+    // 3. Methods 18/19/20/26/27: Linux/Synology Raw Socket Bypasses (signaling-negotiated; auto-skipped on Android/Windows)
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     {
         let local_ip = local_profile
@@ -1512,6 +1635,7 @@ async fn try_advanced_protocol_bypass(
             )
             .await
             {
+                remember_strategy(remote_ip, &ok.strategy);
                 return Ok(ok);
             }
         }
@@ -1533,6 +1657,7 @@ async fn try_advanced_protocol_bypass(
             )
             .await
             {
+                remember_strategy(remote_ip, &ok.strategy);
                 return Ok(ok);
             }
         }
@@ -1554,12 +1679,134 @@ async fn try_advanced_protocol_bypass(
             )
             .await
             {
+                remember_strategy(remote_ip, &ok.strategy);
+                return Ok(ok);
+            }
+        }
+
+        // Method 26: ICMP Echo Tunnel (Protocol 1)
+        if local_profile.supports_icmp && remote_profile.supports_icmp {
+            let icmp_id = (derive_tunnel_spi(session_id) & 0xffff) as u16;
+            info!(
+                "Stage 6H (ICMP-Echo-Tunnel): attempting ICMP Protocol 1 Echo tunnel (ID=0x{:04x}) -> {}",
+                icmp_id, remote_ip
+            );
+            if let Ok(ok) = raw_tunnel_punch(
+                session_id,
+                is_initiator,
+                crate::transport::linux_raw::RawMode::IcmpEcho { id: icmp_id },
+                remote_ip,
+                Duration::from_millis(1600),
+                "ICMP-Echo-Tunnel",
+            )
+            .await
+            {
+                remember_strategy(remote_ip, &ok.strategy);
+                return Ok(ok);
+            }
+        }
+
+        // Method 27: UDP-Lite (Protocol 136, RFC 3828)
+        if local_profile.supports_udplite && remote_profile.supports_udplite && !local_ip.is_unspecified() {
+            let (lp, rp) = if is_initiator {
+                (
+                    derive_fake_tcp_port(session_id, 3),
+                    derive_fake_tcp_port(session_id, 4),
+                )
+            } else {
+                (
+                    derive_fake_tcp_port(session_id, 4),
+                    derive_fake_tcp_port(session_id, 3),
+                )
+            };
+            info!(
+                "Stage 6I (UDPLite-Proto136-Direct): attempting UDP-Lite Protocol 136 bypass {}:{} -> {}:{}",
+                local_ip, lp, remote_ip, rp
+            );
+            if let Ok(ok) = raw_tunnel_punch(
+                session_id,
+                is_initiator,
+                crate::transport::linux_raw::RawMode::UdpLite {
+                    local_ip,
+                    local_port: lp,
+                    remote_port: rp,
+                },
+                remote_ip,
+                Duration::from_millis(1600),
+                "UDPLite-Proto136-Direct",
+            )
+            .await
+            {
+                remember_strategy(remote_ip, &ok.strategy);
                 return Ok(ok);
             }
         }
     }
 
     Err(anyhow!("advanced protocol bypasses did not connect"))
+}
+
+/// Method 24: N4X Polymorphic UDP Morphing punch (wraps handshake & data in QUIC Short or DNS Query header).
+async fn mimic_udp_punch(
+    session_id: u64,
+    is_initiator: bool,
+    socket: Arc<UdpSocket>,
+    targets: &[SocketAddr],
+    mode: MimicMode,
+    overall_timeout: Duration,
+    strategy: &str,
+) -> Result<PunchSuccess> {
+    if targets.is_empty() {
+        return Err(anyhow!("[{}] no targets", strategy));
+    }
+    let syn_wrapped = mode.wrap(
+        session_id,
+        &encode_frame(FrameType::PunchSyn, session_id, b"n4x"),
+    );
+    let ack_wrapped = mode.wrap(
+        session_id,
+        &encode_frame(FrameType::PunchAck, session_id, b"n4x"),
+    );
+    let deadline = Instant::now() + overall_timeout;
+    let mut buf = [0u8; 2048];
+    let mut got_peer = false;
+
+    while Instant::now() < deadline {
+        let pkt = if got_peer || is_initiator {
+            &ack_wrapped
+        } else {
+            &syn_wrapped
+        };
+        for &t in targets.iter().take(16) {
+            let _ = socket.send_to(pkt, t).await;
+        }
+        match timeout(Duration::from_millis(150), socket.recv_from(&mut buf)).await {
+            Ok(Ok((n, peer_addr))) => {
+                if let Some(inner) = mode.unwrap(session_id, &buf[..n]) {
+                    if let Some((ft, sid, _)) = decode_frame(inner) {
+                        if sid == session_id
+                            && matches!(ft, FrameType::PunchSyn | FrameType::PunchAck)
+                        {
+                            got_peer = true;
+                            for _ in 0..3 {
+                                let _ = socket.send_to(&ack_wrapped, peer_addr).await;
+                            }
+                            if is_initiator || ft == FrameType::PunchAck {
+                                info!("[{}] N4X Mimic punch SUCCEEDED! peer={}", strategy, peer_addr);
+                                return Ok(PunchSuccess {
+                                    socket: DirectTransport::from_mimic_udp(socket, mode, session_id),
+                                    peer_addr,
+                                    strategy: strategy.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => continue,
+        }
+    }
+    Err(anyhow!("[{}] timed out", strategy))
 }
 
 /// Method 17: Full-platform RFC 5382 TCP Simultaneous Open P2P Data Tunnel.
@@ -1580,7 +1827,12 @@ async fn tcp_p2p_simultaneous_open_tunnel(
 
     let mut remote_ports: Vec<u16> = Vec::new();
     if let Some(p) = remote_profile.tcp_public_port {
-        remote_ports.push(p);
+        for delta in [0i32, 1, -1, 2, -2, 3] {
+            let cand = (p as i32 + delta).clamp(1024, 65535) as u16;
+            if !remote_ports.contains(&cand) {
+                remote_ports.push(cand);
+            }
+        }
     }
     if !remote_ports.contains(&shared_port) {
         remote_ports.push(shared_port);
@@ -1595,7 +1847,7 @@ async fn tcp_p2p_simultaneous_open_tunnel(
     }
 
     info!(
-        "Stage 6D (TCP-P2P-Direct): RFC 5382 TCP Simultaneous Open local_port={} -> {}:{:?}",
+        "Stage 6D (TCP-P2P-Direct): RFC 5382/6544 ICE-TCP Matrix local_port={} -> {}:{:?}",
         local_port, remote_ip, remote_ports
     );
 
@@ -1621,8 +1873,8 @@ async fn tcp_p2p_simultaneous_open_tunnel(
         }
     }
 
-    // Active simultaneous outbound TCP connect tasks (with jittered retry to survive premature RST)
-    for (idx, rp) in remote_ports.into_iter().take(3).enumerate() {
+    // Active simultaneous outbound TCP connect matrix (up to 8 candidate ports with jittered retry)
+    for (idx, rp) in remote_ports.into_iter().take(8).enumerate() {
         let target = SocketAddr::new(IpAddr::V4(remote_ip), rp);
         let tx = win_tx.clone();
         handles.push(tokio::spawn(async move {

@@ -80,12 +80,24 @@ pub struct NatProfile {
     /// Whether this peer supports Linux Raw GRE (Protocol 47). False on Android/Windows.
     #[serde(default)]
     pub supports_gre: bool,
+    /// Whether this peer supports Linux Raw ICMP Echo Tunnel (Protocol 1). False on Android/Windows.
+    #[serde(default)]
+    pub supports_icmp: bool,
+    /// Whether this peer supports Linux Raw UDP-Lite (Protocol 136). False on Android/Windows.
+    #[serde(default)]
+    pub supports_udplite: bool,
     /// Observed public TCP mapped port (via TCP STUN, if reachable) for RFC 5382 Simultaneous Open.
     #[serde(default)]
     pub tcp_public_port: Option<u16>,
     /// Local reusable TCP port bound during TCP STUN probe.
     #[serde(default)]
     pub tcp_local_port: Option<u16>,
+    /// Measured CGNAT external port allocation velocity (ports/sec) for time-port joint prediction.
+    #[serde(default)]
+    pub port_velocity_per_sec: Option<f32>,
+    /// Additional global IPv6 endpoints (e.g. RFC 4941 privacy + EUI-64 addresses) for multi-IPv6 racing.
+    #[serde(default)]
+    pub extra_ipv6_addrs: Vec<SocketAddr>,
 }
 
 impl Default for NatProfile {
@@ -103,8 +115,12 @@ impl Default for NatProfile {
             supports_fake_tcp: false,
             supports_esp: false,
             supports_gre: false,
+            supports_icmp: false,
+            supports_udplite: false,
             tcp_public_port: None,
             tcp_local_port: None,
+            port_velocity_per_sec: None,
+            extra_ipv6_addrs: Vec::new(),
         }
     }
 }

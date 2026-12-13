@@ -311,6 +311,117 @@ pub async fn probe_ipv4_nat(
     (nat_type, samples)
 }
 
+/// Probe IPv4 NAT type AND measure CGNAT external port allocation velocity (ports/sec)
+/// using precise timestamps for time-port joint prediction.
+async fn probe_ipv4_nat_with_velocity(
+    socket: &UdpSocket,
+    stun_servers: &[String],
+    max_samples: usize,
+) -> (NatType, Vec<SocketAddr>, Option<f32>) {
+    let mut samples: Vec<SocketAddr> = Vec::new();
+    let mut timed: Vec<(tokio::time::Instant, u16)> = Vec::new();
+    let mut used_targets = Vec::new();
+
+    for server in stun_servers {
+        if samples.len() >= max_samples {
+            break;
+        }
+        let resolved: Vec<SocketAddr> = match timeout(Duration::from_secs(2), lookup_host(server)).await
+        {
+            Ok(Ok(addrs)) => addrs.filter(|a| a.is_ipv4()).collect(),
+            _ => continue,
+        };
+        for addr in resolved.into_iter().take(1) {
+            if used_targets.contains(&addr) {
+                continue;
+            }
+            used_targets.push(addr);
+            if let Ok(mapped) = stun_query(socket, addr, Duration::from_millis(800)).await {
+                samples.push(mapped);
+                timed.push((tokio::time::Instant::now(), mapped.port()));
+            }
+            if samples.len() >= max_samples {
+                break;
+            }
+        }
+    }
+
+    let nat_type = classify_nat(&samples);
+    let velocity = if timed.len() >= 2
+        && matches!(
+            nat_type,
+            NatType::SymmetricEasyInc { .. } | NatType::SymmetricEasyDec { .. }
+        ) {
+        let (t0, p0) = timed[0];
+        let (t1, p1) = *timed.last().unwrap();
+        let dt = t1.saturating_duration_since(t0).as_secs_f32();
+        if dt >= 0.05 {
+            let v = (p1 as f32 - p0 as f32) / dt;
+            if v.abs() <= 500.0 {
+                Some(v)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    (nat_type, samples, velocity)
+}
+
+/// Discover additional global unicast IPv6 endpoints (RFC 4941 privacy + EUI-64 addresses).
+fn discover_global_ipv6s(port: u16, exclude: Option<SocketAddr>) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    if port == 0 {
+        return out;
+    }
+    let mut push_v6 = |v6: Ipv6Addr| {
+        let seg0 = v6.segments()[0];
+        let is_global = !v6.is_loopback()
+            && !v6.is_unspecified()
+            && (seg0 & 0xffc0) != 0xfe80 // not link-local
+            && (seg0 & 0xfe00) != 0xfc00 // not ULA
+            && !v6.is_multicast();
+        if is_global {
+            let sa = SocketAddr::new(IpAddr::V6(v6), port);
+            if exclude != Some(sa) && !out.contains(&sa) && out.len() < 4 {
+                out.push(sa);
+            }
+        }
+    };
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                if !ifa.ifa_addr.is_null() && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET6 {
+                    let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                    push_v6(Ipv6Addr::from(sin6.sin6_addr.s6_addr));
+                }
+                cur = ifa.ifa_next;
+            }
+            libc::freeifaddrs(ifap);
+        }
+    }
+
+    for probe in ["[2400:3200::1]:53", "[2001:4860:4860::8888]:80"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("[::]:0") {
+            if sock.connect(probe).is_ok() {
+                if let Ok(SocketAddr::V6(sa)) = sock.local_addr() {
+                    push_v6(*sa.ip());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Probe public IPv6 endpoint via IPv6-capable STUN servers.
 pub async fn probe_ipv6(socket_v6: &UdpSocket, stun_servers: &[String]) -> Option<SocketAddr> {
     for server in stun_servers {
@@ -466,7 +577,7 @@ pub async fn build_nat_profile(
 
     // Run IPv4 STUN, IPv6 STUN, and UPnP/PCP/NAT-PMP concurrently (cuts probe latency from ~7s to ~2s!)
     let (v4_res, public_ipv6, upnp_addr, tcp_probe) = tokio::join!(
-        probe_ipv4_nat(socket_v4, stun_servers, 12),
+        probe_ipv4_nat_with_velocity(socket_v4, stun_servers, 12),
         async {
             match socket_v6 {
                 Some(s6) => probe_ipv6(s6, stun_servers).await,
@@ -490,11 +601,16 @@ pub async fn build_nat_profile(
         },
         probe_tcp_public_port(stun_servers),
     );
-    let (nat_type, samples) = v4_res;
+    let (nat_type, samples, port_velocity_per_sec) = v4_res;
     let (tcp_local_port, tcp_public_port) = tcp_probe;
     let platform = crate::transport::current_platform().to_string();
-    let (supports_fake_tcp, supports_esp, supports_gre) =
+    let (supports_fake_tcp, supports_esp, supports_gre, supports_icmp, supports_udplite) =
         crate::transport::probe_raw_capabilities();
+    let v6_local_port = socket_v6
+        .and_then(|s| s.local_addr().ok())
+        .map(|a| a.port())
+        .unwrap_or(0);
+    let extra_ipv6_addrs = discover_global_ipv6s(v6_local_port, public_ipv6);
 
     let public_ipv4 = samples.last().map(|s| s.ip().to_string());
     let last_public_port = samples.last().map(|s| s.port());
@@ -512,8 +628,12 @@ pub async fn build_nat_profile(
         supports_fake_tcp,
         supports_esp,
         supports_gre,
+        supports_icmp,
+        supports_udplite,
         tcp_public_port,
         tcp_local_port,
+        port_velocity_per_sec,
+        extra_ipv6_addrs,
     }
 }
 
@@ -623,10 +743,25 @@ pub fn merge_nat_samples(
     {
         let min_p = history.iter().map(|s| s.port()).min().unwrap();
         let max_p = history.iter().map(|s| s.port()).max().unwrap();
-        if max_p.saturating_sub(min_p) <= 8192 {
+        let span = max_p.saturating_sub(min_p);
+        if span <= 8192 {
+            // Snap PBA bounds to ISP power-of-2 block alignment (256 / 512 / 1024 / 2048)
+            let block_size: u16 = if span <= 256 {
+                256
+            } else if span <= 512 {
+                512
+            } else if span <= 1024 {
+                1024
+            } else if span <= 2048 {
+                2048
+            } else {
+                4096
+            };
+            let aligned_min = (min_p / block_size) * block_size;
+            let aligned_max = aligned_min.saturating_add(block_size - 1).max(max_p);
             profile.nat_type = NatType::SymmetricPortBlock {
-                min_port: min_p,
-                max_port: max_p,
+                min_port: aligned_min.max(1024),
+                max_port: aligned_max,
             };
         } else {
             profile.nat_type = NatType::SymmetricRandom;

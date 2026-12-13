@@ -43,10 +43,10 @@ pub fn current_platform() -> &'static str {
     }
 }
 
-/// Probe whether this host can open Linux Raw Sockets for Fake-TCP, ESP(50), and GRE(47).
-/// Returns `(supports_fake_tcp, supports_esp, supports_gre)`.
-/// Always returns `(false, false, false)` on Android (non-root VpnService) and Windows (kernel blocks raw TCP).
-pub fn probe_raw_capabilities() -> (bool, bool, bool) {
+/// Probe whether this host can open Linux Raw Sockets for Fake-TCP, ESP(50), GRE(47), ICMP(1), and UDP-Lite(136).
+/// Returns `(supports_fake_tcp, supports_esp, supports_gre, supports_icmp, supports_udplite)`.
+/// Always returns all `false` on Android (non-root VpnService) and Windows (kernel blocks raw sockets).
+pub fn probe_raw_capabilities() -> (bool, bool, bool, bool, bool) {
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     {
         let can_open = |proto: libc::c_int| -> bool {
@@ -62,13 +62,67 @@ pub fn probe_raw_capabilities() -> (bool, bool, bool) {
         };
         (
             can_open(libc::IPPROTO_TCP),
-            can_open(50), // IPPROTO_ESP
-            can_open(47), // IPPROTO_GRE
+            can_open(50),  // IPPROTO_ESP
+            can_open(47),  // IPPROTO_GRE
+            can_open(1),   // IPPROTO_ICMP
+            can_open(136), // IPPROTO_UDPLITE
         )
     }
     #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
     {
-        (false, false, false)
+        (false, false, false, false, false)
+    }
+}
+
+/// N4X Polymorphic Header Morphing wrapper over UDP to bypass ISP DPI QoS throttling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MimicMode {
+    /// RFC 9000 QUIC 1-RTT Short Header (9 bytes: 0x43 + 8-byte DCID).
+    QuicShort,
+    /// RFC 1035 DNS Query Header (12 bytes: tx_id + standard query flags).
+    DnsQuery,
+}
+
+impl MimicMode {
+    pub fn wrap(&self, session_id: u64, payload: &[u8]) -> Vec<u8> {
+        match self {
+            MimicMode::QuicShort => {
+                let mut out = Vec::with_capacity(9 + payload.len());
+                out.push(0x43); // Fixed bit=1, Spin=0, KeyPhase=0, PacketNumberLen=4
+                out.extend_from_slice(&session_id.to_be_bytes());
+                out.extend_from_slice(payload);
+                out
+            }
+            MimicMode::DnsQuery => {
+                let tx_id = ((session_id ^ (session_id >> 16)) as u16).to_be_bytes();
+                let mut out = Vec::with_capacity(12 + payload.len());
+                out.extend_from_slice(&tx_id);
+                // Standard DNS query header: RD=1, QDCOUNT=1
+                out.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+                out.extend_from_slice(payload);
+                out
+            }
+        }
+    }
+
+    pub fn unwrap<'a>(&self, session_id: u64, pkt: &'a [u8]) -> Option<&'a [u8]> {
+        match self {
+            MimicMode::QuicShort => {
+                if pkt.len() > 9 && pkt[0] == 0x43 && pkt[1..9] == session_id.to_be_bytes() {
+                    Some(&pkt[9..])
+                } else {
+                    None
+                }
+            }
+            MimicMode::DnsQuery => {
+                let tx_id = ((session_id ^ (session_id >> 16)) as u16).to_be_bytes();
+                if pkt.len() > 12 && pkt[0..2] == tx_id && pkt[2] == 0x01 && pkt[5] == 0x01 {
+                    Some(&pkt[12..])
+                } else {
+                    None
+                }
+            }
+        }
     }
 }
 
@@ -77,6 +131,11 @@ pub fn probe_raw_capabilities() -> (bool, bool, bool) {
 #[derive(Clone)]
 pub enum DirectTransport {
     Udp(Arc<UdpSocket>),
+    MimicUdp {
+        socket: Arc<UdpSocket>,
+        mode: MimicMode,
+        session_id: u64,
+    },
     Tcp(Arc<TcpFramedLink>),
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     Raw(Arc<linux_raw::RawTunnelLink>),
@@ -87,17 +146,33 @@ impl DirectTransport {
         Self::Udp(socket)
     }
 
+    pub fn from_mimic_udp(socket: Arc<UdpSocket>, mode: MimicMode, session_id: u64) -> Self {
+        Self::MimicUdp {
+            socket,
+            mode,
+            session_id,
+        }
+    }
+
     pub fn from_tcp(stream: TcpStream, peer_addr: SocketAddr) -> Self {
         Self::Tcp(Arc::new(TcpFramedLink::new(stream, peer_addr)))
     }
 
     pub fn is_udp(&self) -> bool {
-        matches!(self, Self::Udp(_))
+        matches!(self, Self::Udp(_) | Self::MimicUdp { .. })
     }
 
     pub fn kind_label(&self) -> &'static str {
         match self {
             Self::Udp(_) => "UDP",
+            Self::MimicUdp {
+                mode: MimicMode::QuicShort,
+                ..
+            } => "N4X-QUIC",
+            Self::MimicUdp {
+                mode: MimicMode::DnsQuery,
+                ..
+            } => "N4X-DNS",
             Self::Tcp(_) => "TCP",
             #[cfg(all(target_os = "linux", not(target_os = "android")))]
             Self::Raw(r) => r.kind_label(),
@@ -108,6 +183,15 @@ impl DirectTransport {
     pub async fn send_to(&self, buf: &[u8], target: SocketAddr) -> io::Result<usize> {
         match self {
             Self::Udp(sock) => sock.send_to(buf, target).await,
+            Self::MimicUdp {
+                socket,
+                mode,
+                session_id,
+            } => {
+                let wrapped = mode.wrap(*session_id, buf);
+                socket.send_to(&wrapped, target).await?;
+                Ok(buf.len())
+            }
             Self::Tcp(link) => link.send(buf).await,
             #[cfg(all(target_os = "linux", not(target_os = "android")))]
             Self::Raw(link) => link.send(buf).await,
@@ -118,6 +202,21 @@ impl DirectTransport {
     pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         match self {
             Self::Udp(sock) => sock.recv_from(buf).await,
+            Self::MimicUdp {
+                socket,
+                mode,
+                session_id,
+            } => {
+                let mut tmp = vec![0u8; buf.len() + 32];
+                loop {
+                    let (n, from) = socket.recv_from(&mut tmp).await?;
+                    if let Some(inner) = mode.unwrap(*session_id, &tmp[..n]) {
+                        let copy_n = inner.len().min(buf.len());
+                        buf[..copy_n].copy_from_slice(&inner[..copy_n]);
+                        return Ok((copy_n, from));
+                    }
+                }
+            }
             Self::Tcp(link) => link.recv(buf).await,
             #[cfg(all(target_os = "linux", not(target_os = "android")))]
             Self::Raw(link) => link.recv(buf).await,
@@ -254,6 +353,14 @@ pub mod linux_raw {
         Gre {
             key: u32,
         },
+        IcmpEcho {
+            id: u16,
+        },
+        UdpLite {
+            local_ip: Ipv4Addr,
+            local_port: u16,
+            remote_port: u16,
+        },
     }
 
     struct RawFdGuard(libc::c_int);
@@ -347,6 +454,8 @@ pub mod linux_raw {
                 RawMode::FakeTcp { .. } => libc::IPPROTO_TCP,
                 RawMode::Esp { .. } => 50,
                 RawMode::Gre { .. } => 47,
+                RawMode::IcmpEcho { .. } => 1,
+                RawMode::UdpLite { .. } => 136,
             };
             let raw_fd = unsafe {
                 libc::socket(
@@ -368,6 +477,8 @@ pub mod linux_raw {
                 RawMode::FakeTcp { remote_port, .. } => remote_port,
                 RawMode::Esp { .. } => 50,
                 RawMode::Gre { .. } => 47,
+                RawMode::IcmpEcho { id } => id,
+                RawMode::UdpLite { remote_port, .. } => remote_port,
             };
             let async_fd = AsyncFd::new(RawFdGuard(raw_fd))?;
             Ok(Self {
@@ -390,6 +501,8 @@ pub mod linux_raw {
                 RawMode::FakeTcp { .. } => "Fake-TCP",
                 RawMode::Esp { .. } => "ESP-50",
                 RawMode::Gre { .. } => "GRE-47",
+                RawMode::IcmpEcho { .. } => "ICMP-1",
+                RawMode::UdpLite { .. } => "UDPLite-136",
             }
         }
 
@@ -440,6 +553,38 @@ pub mod linux_raw {
                     pkt.extend_from_slice(&[0x20, 0x00, 0x88, 0xb5]);
                     pkt.extend_from_slice(&key.to_be_bytes());
                     pkt.extend_from_slice(payload);
+                    self.send_raw_ip_payload(&pkt).await?;
+                    Ok(payload.len())
+                }
+                RawMode::IcmpEcho { id } => {
+                    // RFC 792 ICMP Echo Request (Type=8, Code=0) carrying N4E1 payload
+                    let seq = (self.seq.fetch_add(1, Ordering::Relaxed) & 0xffff) as u16;
+                    let mut pkt = Vec::with_capacity(8 + payload.len());
+                    pkt.extend_from_slice(&[8u8, 0u8, 0u8, 0u8]);
+                    pkt.extend_from_slice(&id.to_be_bytes());
+                    pkt.extend_from_slice(&seq.to_be_bytes());
+                    pkt.extend_from_slice(payload);
+                    let csum = internet_checksum(&pkt);
+                    pkt[2] = (csum >> 8) as u8;
+                    pkt[3] = (csum & 0xff) as u8;
+                    self.send_raw_ip_payload(&pkt).await?;
+                    Ok(payload.len())
+                }
+                RawMode::UdpLite {
+                    local_ip,
+                    local_port,
+                    remote_port,
+                } => {
+                    // RFC 3828 UDP-Lite (Protocol 136): 8-byte header, coverage = 8 (header only)
+                    let mut pkt = Vec::with_capacity(8 + payload.len());
+                    pkt.extend_from_slice(&local_port.to_be_bytes());
+                    pkt.extend_from_slice(&remote_port.to_be_bytes());
+                    pkt.extend_from_slice(&8u16.to_be_bytes()); // Checksum Coverage = 8 bytes
+                    pkt.extend_from_slice(&[0u8, 0u8]);
+                    pkt.extend_from_slice(payload);
+                    let csum = udplite_checksum(local_ip, self.remote_ip, pkt.len() as u16, &pkt[..8]);
+                    pkt[6] = (csum >> 8) as u8;
+                    pkt[7] = (csum & 0xff) as u8;
                     self.send_raw_ip_payload(&pkt).await?;
                     Ok(payload.len())
                 }
@@ -575,9 +720,80 @@ pub mod linux_raw {
                         out_buf[..copy_n].copy_from_slice(&payload[..copy_n]);
                         return Ok((copy_n, self.remote_addr));
                     }
+                    RawMode::IcmpEcho { id } => {
+                        if body.len() <= 8 || (body[0] != 8 && body[0] != 0) {
+                            continue;
+                        }
+                        let pkt_id = u16::from_be_bytes([body[4], body[5]]);
+                        if pkt_id != id {
+                            continue;
+                        }
+                        let payload = &body[8..];
+                        let copy_n = payload.len().min(out_buf.len());
+                        out_buf[..copy_n].copy_from_slice(&payload[..copy_n]);
+                        return Ok((copy_n, self.remote_addr));
+                    }
+                    RawMode::UdpLite {
+                        local_port,
+                        remote_port,
+                        ..
+                    } => {
+                        if body.len() <= 8 {
+                            continue;
+                        }
+                        let sport = u16::from_be_bytes([body[0], body[1]]);
+                        let dport = u16::from_be_bytes([body[2], body[3]]);
+                        if dport != local_port || sport != remote_port {
+                            continue;
+                        }
+                        let payload = &body[8..];
+                        let copy_n = payload.len().min(out_buf.len());
+                        out_buf[..copy_n].copy_from_slice(&payload[..copy_n]);
+                        return Ok((copy_n, self.remote_addr));
+                    }
                 }
             }
         }
+    }
+
+    fn internet_checksum(data: &[u8]) -> u16 {
+        let mut sum: u32 = 0;
+        let mut i = 0;
+        while i + 1 < data.len() {
+            sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+            i += 2;
+        }
+        if i < data.len() {
+            sum += (data[i] as u32) << 8;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn udplite_checksum(src: Ipv4Addr, dst: Ipv4Addr, total_len: u16, covered_hdr: &[u8]) -> u16 {
+        let mut sum: u32 = 0;
+        let add_words = |sum: &mut u32, bytes: &[u8]| {
+            let mut i = 0;
+            while i + 1 < bytes.len() {
+                *sum += u16::from_be_bytes([bytes[i], bytes[i + 1]]) as u32;
+                i += 2;
+            }
+            if i < bytes.len() {
+                *sum += (bytes[i] as u32) << 8;
+            }
+        };
+        add_words(&mut sum, &src.octets());
+        add_words(&mut sum, &dst.octets());
+        sum += 136u32; // IPPROTO_UDPLITE
+        sum += total_len as u32;
+        add_words(&mut sum, covered_hdr);
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let res = !(sum as u16);
+        if res == 0 { 0xffff } else { res }
     }
 
     fn build_tcp_segment(
