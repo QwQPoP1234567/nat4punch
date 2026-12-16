@@ -103,6 +103,7 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
 
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
+        .no_proxy()
         .user_agent(format!("nat4punch/{}", current_version()))
         .timeout(Duration::from_secs(timeout_secs))
         .build()?)

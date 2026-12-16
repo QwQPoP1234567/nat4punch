@@ -14,6 +14,7 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
+import java.net.Proxy
 import java.net.URL
 import java.util.concurrent.Executors
 
@@ -21,6 +22,7 @@ class Nat4PunchVpnService : VpnService() {
 
     companion object {
         const val ACTION_STOP_VPN = "xyz.nat4punch.app.ACTION_STOP_VPN"
+        const val ACTION_CLOSE_TUN = "xyz.nat4punch.app.ACTION_CLOSE_TUN"
         private const val CHANNEL_ID = "nat4punch_vpn_keepalive"
         private const val NOTIF_ID = 17080
     }
@@ -36,7 +38,7 @@ class Nat4PunchVpnService : VpnService() {
             if (!keepAliveRunning) return
             bgExecutor.execute {
                 try {
-                    val conn = (URL("http://127.0.0.1:17080/api/status").openConnection() as HttpURLConnection).apply {
+                    val conn = (URL("http://127.0.0.1:17080/api/status").openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = 2000
                         readTimeout = 2500
@@ -71,6 +73,18 @@ class Nat4PunchVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_CLOSE_TUN) {
+            synchronized(this) {
+                try {
+                    tunInterface?.close()
+                } catch (_: Exception) {
+                }
+                tunInterface = null
+            }
+            updateNotification("nat4punch 已断开", "虚拟网卡已释放 · 点击打开控制台重新连接")
+            return START_STICKY
+        }
+
         if (intent?.action == ACTION_STOP_VPN) {
             keepAliveRunning = false
             mainHandler.removeCallbacks(statusSyncRunnable)

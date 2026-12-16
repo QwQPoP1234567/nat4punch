@@ -206,6 +206,7 @@ async fn report_punch_telemetry(
     });
 
     let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(4))
         .build()
     else {
@@ -524,6 +525,11 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
         None => opts.signal.clone(),
     };
 
+    let mut stop_rx = opts.stop_rx;
+    if stop_rx.as_ref().map(|r| *r.borrow()).unwrap_or(false) {
+        return Ok(());
+    }
+
     info!(
         "Step 1/3: Connecting to Mesh room '{}' (E2EE=ChaCha20-Poly1305, relay={}, mode={}) as fixed peer {}...",
         opts.room,
@@ -531,14 +537,41 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
         preset_cn_label(&opts.punch_cfg),
         my_peer_id
     );
-    let (ws_tx, mut text_rx, mut bin_rx) =
-        connect_signal_ws(&base_url, &opts.room, &opts.password, &my_peer_id).await?;
+    let (ws_tx, mut text_rx, mut bin_rx) = if let Some(ref mut srx) = stop_rx {
+        tokio::select! {
+            _ = srx.changed() => {
+                if *srx.borrow() {
+                    info!("Mesh VPN 在连接信令期间已取消停止");
+                    return Ok(());
+                }
+                connect_signal_ws(&base_url, &opts.room, &opts.password, &my_peer_id).await?
+            }
+            res = connect_signal_ws(&base_url, &opts.room, &opts.password, &my_peer_id) => res?,
+        }
+    } else {
+        connect_signal_ws(&base_url, &opts.room, &opts.password, &my_peer_id).await?
+    };
 
     let (my_virtual_ip, initial_peers): (Ipv4Addr, Vec<PeerSummary>) = loop {
-        let raw = text_rx
-            .recv()
-            .await
-            .ok_or_else(|| anyhow!("Signaling WebSocket closed before Welcome"))?;
+        let raw_opt = if let Some(ref mut srx) = stop_rx {
+            if *srx.borrow() {
+                let _ = ws_tx.send(Message::Close(None));
+                return Ok(());
+            }
+            tokio::select! {
+                _ = srx.changed() => {
+                    if *srx.borrow() {
+                        let _ = ws_tx.send(Message::Close(None));
+                        return Ok(());
+                    }
+                    continue;
+                }
+                m = text_rx.recv() => m,
+            }
+        } else {
+            text_rx.recv().await
+        };
+        let raw = raw_opt.ok_or_else(|| anyhow!("Signaling WebSocket closed before Welcome"))?;
         if let Ok(SignalMsg::Welcome {
             virtual_ip,
             peers,
@@ -558,6 +591,11 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
             break (vip, peers);
         }
     };
+
+    if stop_rx.as_ref().map(|r| *r.borrow()).unwrap_or(false) {
+        let _ = ws_tx.send(Message::Close(None));
+        return Ok(());
+    }
 
     info!(
         "Step 2/3: Creating Wintun virtual network adapter '{}'...",
@@ -996,7 +1034,6 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
     });
 
     // Main Signaling Loop (with graceful stop signal + live forwards broadcast)
-    let mut stop_rx = opts.stop_rx;
     let mut stopped_by_user = false;
     loop {
         let raw_opt = if let Some(ref mut srx) = stop_rx {
@@ -1481,7 +1518,10 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
         }
     }
 
-    // Thorough cleanup: abort all child tasks, close WebSocket, and release Wintun session
+    // Thorough cleanup:
+    // 1. Close virtual TUN device FIRST so any blocking reader unblocks immediately.
+    tun.close();
+    // 2. Abort all child tasks (TUN outbound, relay inbound, ping/status, escort, and all peer punch/recv loops).
     tun_out_handle.abort();
     relay_in_handle.abort();
     status_handle.abort();
@@ -1492,17 +1532,21 @@ pub async fn run_mesh_vpn(opts: MeshOptions) -> Result<()> {
             h.abort();
         }
     }
-    // Send clean WebSocket Close frame before dropping ws_tx so Cloudflare Worker fires webSocketClose immediately
+    // 3. Send clean WebSocket Close frame before dropping ws_tx so Cloudflare Worker fires webSocketClose immediately.
     let _ = ws_tx.send(Message::Close(None));
     tokio::time::sleep(Duration::from_millis(80)).await;
     drop(ws_tx);
-    tun.close();
     {
         let mut st = opts.app_state.status.write().await;
         st.running = false;
         st.my_virtual_ip.clear();
         st.my_peer_id.clear();
         st.peers.clear();
+        st.topology_edges.clear();
+        st.topology_hop_paths.clear();
+        st.active_punch_pairs.clear();
+        st.waiting_punch_count = 0;
+        st.room_config = None;
     }
     opts.app_state.clear_remote_forwards().await;
     if stopped_by_user {

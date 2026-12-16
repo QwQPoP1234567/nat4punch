@@ -332,16 +332,19 @@ impl AppState {
         self.status.write().await.my_device_name = clean;
     }
 
-    /// Gracefully stop the active Mesh VPN task and wait for Wintun + WebSocket cleanup.
+    /// Gracefully stop the active Mesh VPN task and wait for Wintun/TUN + WebSocket cleanup.
+    /// Forces `abort()` if graceful shutdown exceeds 3s so no ghost task can ever overwrite status.
     pub async fn stop_vpn(&self) {
         let prev = self.vpn_task.lock().await.take();
-        if let Some((stop_tx, handle)) = prev {
+        if let Some((stop_tx, mut handle)) = prev {
             let _ = stop_tx.send(true);
-            if tokio::time::timeout(Duration::from_secs(3), handle)
-                .await
-                .is_err()
-            {
-                warn!("Mesh VPN graceful shutdown timed out after 3s");
+            tokio::select! {
+                _ = &mut handle => {}
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {
+                    warn!("Mesh VPN graceful shutdown timed out after 3s -> aborting task");
+                    handle.abort();
+                    let _ = handle.await;
+                }
             }
         }
         let mut st = self.status.write().await;
@@ -349,6 +352,11 @@ impl AppState {
         st.my_virtual_ip.clear();
         st.my_peer_id.clear();
         st.peers.clear();
+        st.topology_edges.clear();
+        st.topology_hop_paths.clear();
+        st.active_punch_pairs.clear();
+        st.waiting_punch_count = 0;
+        st.room_config = None;
         drop(st);
         self.remote_forwards.write().await.clear();
     }

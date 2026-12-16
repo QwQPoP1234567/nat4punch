@@ -27,6 +27,7 @@ struct AndroidWebLogMakeWriter {
 
 struct AndroidWebLogWriter {
     app_state: Arc<AppState>,
+    buf: String,
 }
 
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AndroidWebLogMakeWriter {
@@ -34,6 +35,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AndroidWebLogMakeWriter {
     fn make_writer(&'a self) -> Self::Writer {
         AndroidWebLogWriter {
             app_state: self.app_state.clone(),
+            buf: String::new(),
         }
     }
 }
@@ -41,13 +43,28 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AndroidWebLogMakeWriter {
 impl Write for AndroidWebLogWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let text = String::from_utf8_lossy(buf);
-        for line in text.lines() {
-            self.app_state.push_log_line(line);
+        self.buf.push_str(&text);
+        while let Some(pos) = self.buf.find('\n') {
+            let line = self.buf[..pos].trim_end_matches('\r').to_string();
+            self.buf.drain(..=pos);
+            if !line.is_empty() {
+                self.app_state.push_log_line(&line);
+            }
         }
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
+        if !self.buf.trim().is_empty() {
+            let line = std::mem::take(&mut self.buf);
+            self.app_state.push_log_line(line.trim_end());
+        }
         Ok(())
+    }
+}
+
+impl Drop for AndroidWebLogWriter {
+    fn drop(&mut self) {
+        let _ = self.flush();
     }
 }
 
@@ -60,6 +77,17 @@ pub extern "system" fn Java_xyz_nat4punch_app_NativeBridge_initRuntime(
     data_dir: JString,
     web_port: jint,
 ) -> jstring {
+    // Never use Android system proxy for P2P signaling / STUN / telemetry
+    for k in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        std::env::remove_var(k);
+    }
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 

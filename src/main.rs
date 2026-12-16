@@ -344,6 +344,17 @@ fn open_browser(url: &str) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Never route P2P signaling / STUN / update / telemetry traffic through system proxies (Clash/v2rayN/etc.)
+    for k in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        std::env::remove_var(k);
+    }
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 

@@ -2,11 +2,13 @@ package xyz.nat4punch.app
 
 import android.os.Handler
 import android.os.Looper
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
+import java.net.Proxy
 import java.net.URL
 import java.util.concurrent.Executors
 
@@ -21,7 +23,7 @@ class LocalApiClient(private val baseUrl: String) {
     fun get(path: String, onDone: (JSONObject?, String?) -> Unit) {
         executor.execute {
             try {
-                val conn = (URL(baseUrl + path).openConnection() as HttpURLConnection).apply {
+                val conn = (URL(baseUrl + path).openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 2500
                     readTimeout = 4000
@@ -38,10 +40,30 @@ class LocalApiClient(private val baseUrl: String) {
         }
     }
 
+    fun getArray(path: String, onDone: (JSONArray?, String?) -> Unit) {
+        executor.execute {
+            try {
+                val conn = (URL(baseUrl + path).openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 2500
+                    readTimeout = 4000
+                }
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val text = stream?.use { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() } ?: "[]"
+                conn.disconnect()
+                val arr = JSONArray(text)
+                mainHandler.post { onDone(arr, null) }
+            } catch (e: Exception) {
+                mainHandler.post { onDone(null, e.message ?: "请求失败") }
+            }
+        }
+    }
+
     fun post(path: String, body: JSONObject? = null, timeoutMs: Int = 6000, onDone: (JSONObject?, String?) -> Unit) {
         executor.execute {
             try {
-                val conn = (URL(baseUrl + path).openConnection() as HttpURLConnection).apply {
+                val conn = (URL(baseUrl + path).openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
                     requestMethod = "POST"
                     connectTimeout = 3000
                     readTimeout = timeoutMs

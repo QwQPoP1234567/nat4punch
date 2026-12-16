@@ -363,7 +363,9 @@ class MainActivity : Activity() {
                 typeface = if (i == idx) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             }
         }
-        if (idx == 3) renderLogs()
+        if (idx == 3) {
+            fetchLogsNow()
+        }
     }
 
     // ==================== Tab 0: Monitor ====================
@@ -735,18 +737,22 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun fetchLogsNow() {
+        api.getArray("/api/logs") { arr, _ ->
+            if (arr == null) return@getArray
+            val list = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) list.add(arr.optString(i))
+            cachedLogs = list
+            renderLogs()
+        }
+    }
+
     private fun refreshStatusAndLogs() {
         api.get("/api/status") { st, _ ->
             if (st != null) renderStatus(st)
         }
         if (activeTab == 3) {
-            api.get("/api/logs") { res, _ ->
-                val arr = res?.optJSONArray("logs") ?: return@get
-                val list = ArrayList<String>(arr.length())
-                for (i in 0 until arr.length()) list.add(arr.optString(i))
-                cachedLogs = list
-                renderLogs()
-            }
+            fetchLogsNow()
         }
     }
 
@@ -1138,8 +1144,16 @@ class MainActivity : Activity() {
     }
 
     private fun stopVpn() {
-        api.post("/api/vpn/stop") { res, err ->
-            toast(if (res?.optBoolean("ok") == true) "已断开停止" else "停止失败: ${err ?: ""}")
+        toast("正在安全断开虚拟局域网...")
+        api.post("/api/vpn/stop", JSONObject(), 8000) { res, err ->
+            try {
+                val closeIntent = Intent(this, Nat4PunchVpnService::class.java).apply {
+                    action = Nat4PunchVpnService.ACTION_CLOSE_TUN
+                }
+                startService(closeIntent)
+            } catch (_: Exception) {
+            }
+            toast(if (res?.optBoolean("ok") == true) "已彻底断开虚拟局域网" else "停止失败: ${err ?: ""}")
             refreshStatusAndLogs()
         }
     }
